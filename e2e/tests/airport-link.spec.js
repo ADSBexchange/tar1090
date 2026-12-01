@@ -14,6 +14,7 @@ const HTTP_OK = 200;
 const AIRPORT_INDEX_MARKER = 'id="hero-title"';
 const LOCAL_SKIP_REASON = "the local recipe serves no airport pages; nginx falls back to index.html";
 const NAV_ROW_GAP_PX = 2;
+const CROPPED_BACKGROUND_ICONS = ["destinationIcon", "svg"];
 const LAYOUT_SIZES = {
   desktop: [{ width: 1400, height: 900 }, { width: 800, height: 900 }],
   mobile: [null],
@@ -40,7 +41,7 @@ test("nothing in the destination row overlaps the Airports card", async ({ page,
     if (size) await page.setViewportSize(size);
     await revealNavRow(page);
     await expect(page.locator(AIRPORTS_LINK)).toBeVisible();
-    await expectNoUiOverlap(page, { within: NAV_ROW, minGapPx: NAV_ROW_GAP_PX });
+    await expectNoUiOverlap(page, { within: NAV_ROW, minGapPx: NAV_ROW_GAP_PX, ignore: CROPPED_BACKGROUND_ICONS });
   }
 });
 

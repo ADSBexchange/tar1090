@@ -832,14 +832,11 @@ table.infoSectionTable tr td {
 }
 
 .mapDestinationLinks {
-    --TAILVISION_FG: #8fe3a5;
-    --TAILVISION_EDGE: #2f6b45;
-    --AIRPORTS_FG: #8cc8ff;
-    --AIRPORTS_EDGE: #2c5a85;
-    --AIRPORTS_ICON_BG: #13263a;
+    --TAILVISION_ACCENT: #29d682;
+    --AIRPORTS_ACCENT: #9e5be9;
+    --TAILVISION_INK: #0b1a12;
+    --AIRPORTS_INK: #160b24;
     --DESTINATION_BG: #0e1219;
-    --NEW_BADGE_BG: #ffb547;
-    --NEW_BADGE_FG: #1a1200;
     display: flex;
     flex-wrap: wrap;
     gap: calc( 6px * var(--SCALE));
@@ -850,82 +847,102 @@ table.infoSectionTable tr td {
 }
 
 .destinationLink {
+    --DESTINATION_ACCENT: var(--TAILVISION_ACCENT);
+    --DESTINATION_INK: var(--TAILVISION_INK);
+    position: relative;
     flex: 1 1 calc( 140px * var(--SCALE));
     display: flex;
-    align-items: flex-start;
-    gap: calc( 7px * var(--SCALE));
+    align-items: stretch;
+    min-height: calc( 56px * var(--SCALE));
     box-sizing: border-box;
+    overflow: hidden;
     text-decoration: none;
-    padding: calc( 8px * var(--SCALE));
     border-radius: calc( 8px * var(--SCALE));
     background-color: var(--DESTINATION_BG);
+    border: 1px solid var(--DESTINATION_ACCENT);
 }
 
 .destinationLink.hidden {
     display: none;
 }
 
-#tailvision_link {
-    color: var(--TAILVISION_FG);
-    box-shadow: inset 0 0 0 1px var(--TAILVISION_EDGE);
-}
-
-#tailvision_link:hover {
-    box-shadow: inset 0 0 0 1px var(--TAILVISION_FG);
+.destinationLink:hover {
+    box-shadow: 0 0 0 1px var(--DESTINATION_ACCENT);
 }
 
 #airports_link {
-    color: var(--AIRPORTS_FG);
-    box-shadow: inset 0 0 0 1px var(--AIRPORTS_EDGE);
+    --DESTINATION_ACCENT: var(--AIRPORTS_ACCENT);
+    --DESTINATION_INK: var(--AIRPORTS_INK);
 }
 
-#airports_link:hover {
-    box-shadow: inset 0 0 0 1px var(--AIRPORTS_FG);
+.destinationTile {
+    position: relative;
+    flex: none;
+    width: calc( 46px * var(--SCALE));
+    overflow: hidden;
+    background-color: var(--DESTINATION_ACCENT);
+    color: var(--DESTINATION_INK);
 }
 
 .destinationIcon {
-    flex: none;
-    box-sizing: border-box;
-    width: calc( 24px * var(--SCALE));
-    height: calc( 24px * var(--SCALE));
-    margin-top: calc( 1px * var(--SCALE));
-    border-radius: calc( 6px * var(--SCALE));
-    object-fit: contain;
+    position: absolute;
+    width: calc( 72px * var(--SCALE));
+    height: calc( 72px * var(--SCALE));
+    left: calc( -14px * var(--SCALE));
+    top: calc( -6px * var(--SCALE));
+}
+
+#tailvision_link .destinationIcon {
+    mix-blend-mode: multiply;
 }
 
 #airports_link .destinationIcon {
-    padding: calc( 3px * var(--SCALE));
-    background-color: var(--AIRPORTS_ICON_BG);
+    left: calc( -18px * var(--SCALE));
+    top: calc( -2px * var(--SCALE));
+    transform: rotate(-35deg);
+}
+
+.destinationText {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    padding: calc( 6px * var(--SCALE)) calc( 7px * var(--SCALE));
 }
 
 .destinationTitle {
     display: block;
     font-weight: bold;
-    font-size: var(--FS3);
-    line-height: calc( 20px * var(--SCALE));
+    font-size: calc( 14px * var(--SCALE));
+    line-height: calc( 18px * var(--SCALE));
     white-space: nowrap;
+    color: var(--DESTINATION_ACCENT);
+}
+
+#airports_link .destinationTitle {
+    padding-right: calc( 30px * var(--SCALE));
 }
 
 .destinationDescription {
     display: block;
-    font-size: calc( 12px * var(--SCALE));
-    line-height: calc( 15px * var(--SCALE));
+    font-size: calc( 11.5px * var(--SCALE));
+    line-height: calc( 14px * var(--SCALE));
     color: var(--TXTCOLOR3);
     margin-top: calc( 2px * var(--SCALE));
 }
 
 .newBadge {
-    display: inline-block;
-    font-size: var(--FS1);
+    position: absolute;
+    top: calc( 4px * var(--SCALE));
+    right: calc( 4px * var(--SCALE));
+    font-size: calc( 8.5px * var(--SCALE));
     line-height: 1;
     font-weight: bold;
     letter-spacing: 0.06em;
-    color: var(--NEW_BADGE_FG);
-    background-color: var(--NEW_BADGE_BG);
-    padding: calc( 3px * var(--SCALE)) calc( 5px * var(--SCALE));
-    border-radius: calc( 4px * var(--SCALE));
-    vertical-align: calc( 2px * var(--SCALE));
-    margin-left: calc( 6px * var(--SCALE));
+    color: var(--DESTINATION_INK);
+    background-color: var(--DESTINATION_ACCENT);
+    padding: calc( 2px * var(--SCALE)) calc( 3px * var(--SCALE));
+    border-radius: calc( 3px * var(--SCALE));
 }
 .infoBlockTitleText {
     font-weight: bold;

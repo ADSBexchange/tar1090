@@ -18,7 +18,7 @@ const AIRPORTS_ID = 'id="airports_link"';
 const TARGET_BLANK = 'target="_blank"';
 const DESTINATION_CLASS = 'class="destinationLink"';
 const CLASS_ATTRIBUTE = 'class="';
-const ICON_OPENING = '<svg class="destinationIcon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">';
+const ICON_OPENING = '<span class="destinationTile"><svg class="destinationIcon" width="72" height="72" viewBox="0 0 24 24" aria-hidden="true">';
 const DESCRIPTION_CLASS = 'class="destinationDescription"';
 
 const navRow = INDEX_HTML.match(NAV_ROW_PATTERN);
