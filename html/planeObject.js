@@ -721,6 +721,8 @@ PlaneObject.prototype.getMarkerColor = function(options) {
     }
 
     let alt = options.noRound ? this.altitude : this.alt_rounded;
+    if (alt == null && this.dataSource == 'sate' && sateNoAltColorAlt != null)
+        alt = sateNoAltColorAlt;
     if (this.category == 'C3' || this.icaoType == 'TWR' || (this.icaoType == null && this.squawk == 7777))
         alt = 'ground';
 
