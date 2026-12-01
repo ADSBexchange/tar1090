@@ -919,30 +919,12 @@ table.infoSectionTable tr td {
     color: var(--DESTINATION_ACCENT);
 }
 
-#airports_link .destinationTitle {
-    padding-right: calc( 30px * var(--SCALE));
-}
-
 .destinationDescription {
     display: block;
     font-size: calc( 11.5px * var(--SCALE));
     line-height: calc( 14px * var(--SCALE));
     color: var(--TXTCOLOR3);
     margin-top: calc( 2px * var(--SCALE));
-}
-
-.newBadge {
-    position: absolute;
-    top: calc( 4px * var(--SCALE));
-    right: calc( 4px * var(--SCALE));
-    font-size: calc( 8.5px * var(--SCALE));
-    line-height: 1;
-    font-weight: bold;
-    letter-spacing: 0.06em;
-    color: var(--DESTINATION_INK);
-    background-color: var(--DESTINATION_ACCENT);
-    padding: calc( 2px * var(--SCALE)) calc( 3px * var(--SCALE));
-    border-radius: calc( 3px * var(--SCALE));
 }
 .infoBlockTitleText {
     font-weight: bold;

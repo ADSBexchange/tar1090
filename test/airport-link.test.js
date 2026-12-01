@@ -12,7 +12,7 @@ const ANCHOR_PATTERN = /<a\b[^>]*>[\s\S]*?<\/a>/g;
 const AIRPORTS_PATH = "/airports";
 const AIRPORTS_HREF = `href="${AIRPORTS_PATH}"`;
 const HREF_VALUE_PATTERN = /\bhref="([^"]*)"/;
-const AIRPORTS_TITLE = '<span class="destinationTitle">Airports<span class="newBadge">NEW</span></span>';
+const AIRPORTS_TITLE = '<span class="destinationTitle">Airports</span>';
 const TAILVISION_ID = 'id="tailvision_link"';
 const AIRPORTS_ID = 'id="airports_link"';
 const TARGET_BLANK = 'target="_blank"';
@@ -48,7 +48,7 @@ test("Airports card opens in a new tab with one destinationLink class and its id
   assert.strictEqual(openingTag.split(CLASS_ATTRIBUTE).length - 1, 1);
 });
 
-test("Airports card carries the plane icon, NEW badge and a description", () => {
+test("Airports card carries the plane icon, its title and a description", () => {
   assert.ok(airportsAnchor.includes(ICON_OPENING));
   assert.ok(airportsAnchor.includes(AIRPORTS_TITLE));
   assert.ok(airportsAnchor.includes(DESCRIPTION_CLASS));
