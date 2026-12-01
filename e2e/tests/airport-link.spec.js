@@ -4,8 +4,8 @@ const { expect, isDevTarget } = require("../lib/globe");
 const { expectNoUiOverlap } = require("../lib/ui-layout-check");
 const { openMap } = require("../lib/map-page");
 
-const NAV_ROW = ".mapNavigationLinks";
-const AIRPORTS_LINK = '.mapNavigationLinks a[href="/airports"]';
+const NAV_ROW = ".mapDestinationLinks";
+const AIRPORTS_LINK = '.mapDestinationLinks a[href="/airports"]';
 const AIRPORTS_PATH = "/airports";
 const AIRPORTS_TEXT = "Airports";
 const NEW_TAB_TARGET = "_blank";
@@ -24,7 +24,7 @@ async function revealNavRow(page) {
   if (!(await page.locator(NAV_ROW).first().isVisible())) await page.locator(SIDEBAR_TOGGLE).click();
 }
 
-test("the Airports chip is visible in the right panel with a new-tab link to /airports", async ({ page, baseURL }) => {
+test("the Airports card is visible in the right panel with a new-tab link to /airports", async ({ page, baseURL }) => {
   await openMap(page, baseURL);
   await revealNavRow(page);
   const link = page.locator(AIRPORTS_LINK);
@@ -33,7 +33,7 @@ test("the Airports chip is visible in the right panel with a new-tab link to /ai
   await expect(link).toHaveAttribute("target", NEW_TAB_TARGET);
 });
 
-test("nothing in the navigation row overlaps the Airports chip", async ({ page, baseURL }, testInfo) => {
+test("nothing in the destination row overlaps the Airports card", async ({ page, baseURL }, testInfo) => {
   const sizes = LAYOUT_SIZES[testInfo.project.name] || [null];
   await openMap(page, baseURL);
   for (const size of sizes) {
