@@ -848,6 +848,13 @@ function altitudeColor(altitude) {
     return [h, s, l];
 }
 
+// outline color for aircraft of type sate without altitude, null for the normal outline
+PlaneObject.prototype.sateNoAltOutline = function() {
+    if (sateNoAltOutlineColor == null || this.dataSource != 'sate' || this.altitude != null || (this.shape && this.shape.svg))
+        return null;
+    return sateNoAltOutlineColor;
+};
+
 PlaneObject.prototype.setMarkerRgb = function() {
     let hsl = this.getMarkerColor({noRound: true});
     let rgb = hslToRgb(hsl, 'array');
@@ -861,7 +868,8 @@ PlaneObject.prototype.setMarkerRgb = function() {
 PlaneObject.prototype.updateIcon = function() {
 
     let fillColor = hslToRgb(this.getMarkerColor());
-    let svgKey  = fillColor + '!' + this.shape.name + '!' + this.strokeWidth;
+    const outlineColor = this.sateNoAltOutline();
+    let svgKey  = fillColor + '!' + this.shape.name + '!' + this.strokeWidth + (outlineColor ? '!' + outlineColor : '');
     let labelText = null;
 
     if ( g.enableLabels && (!multiSelect || (multiSelect && this.selected)) &&
@@ -957,7 +965,7 @@ PlaneObject.prototype.updateIcon = function() {
         //console.log(this.icao + " new icon and style " + this.markerSvgKey + " -> " + svgKey);
 
         if (iconCache[svgKey] == undefined) {
-            let svgURI = svgShapeToURI(this.shape, fillColor, OutlineADSBColor, this.strokeWidth);
+            let svgURI = svgShapeToURI(this.shape, fillColor, OutlineADSBColor, this.strokeWidth, null, outlineColor);
 
             addToIconCache.push([svgKey, null, svgURI]);
 
@@ -1735,6 +1743,7 @@ PlaneObject.prototype.clearMarker = function() {
         this.glMarker.visible = false;
     }
     delete this.glMarker;
+    this.updateGlOutline(null);
     delete this.styleKey;
     delete this.olPoint;
 };
@@ -1792,6 +1801,7 @@ PlaneObject.prototype.updateMarker = function(moved) {
         }
     }
 
+    const glOutlineColor = (webgl && webglOutlineLayer) ? this.sateNoAltOutline() : null;
     if (webgl) {
         if (!this.glMarker) {
             this.glMarker = new ol.Feature(this.olPoint);
@@ -1803,7 +1813,7 @@ PlaneObject.prototype.updateMarker = function(moved) {
         this.glMarker.set('rotation', iconRotation * Math.PI / 180.0 + g.mapOrientation);
         this.glMarker.set('scale', this.scale * Math.max(this.shape.w, this.shape.h) / glIconSize);
         this.glMarker.set('sx', getSpriteX(this.shape) * glIconSize);
-        this.glMarker.set('sy', getSpriteY(this.shape) * glIconSize);
+        this.glMarker.set('sy', getSpriteOffsetY(this.shape, glOutlineColor ? glBandNoOutline : 0));
     }
 
     if (this.marker && (!webgl || g.enableLabels)) {
@@ -1820,6 +1830,32 @@ PlaneObject.prototype.updateMarker = function(moved) {
     if (!webgl && this.glMarker && this.glMarker.visible) {
         webglFeatures.removeFeature(this.glMarker);
         this.glMarker.visible = false;
+    }
+    this.updateGlOutline((this.glMarker && this.glMarker.visible) ? glOutlineColor : null);
+};
+
+// webGL icon outline in its own color: a silhouette on webglOutlineLayer below the icon
+PlaneObject.prototype.updateGlOutline = function(color) {
+    if (!color) {
+        if (this.glOutline && this.glOutline.visible)
+            webglOutlineFeatures.removeFeature(this.glOutline);
+        delete this.glOutline;
+        return;
+    }
+    if (!this.glOutline) {
+        this.glOutline = new ol.Feature(this.olPoint);
+        this.glOutline.hex = `${this.icao}`;
+    }
+    this.glOutline.set('r', parseInt(color.substring(1, 3), 16));
+    this.glOutline.set('g', parseInt(color.substring(3, 5), 16));
+    this.glOutline.set('b', parseInt(color.substring(5, 7), 16));
+    this.glOutline.set('rotation', this.glMarker.get('rotation'));
+    this.glOutline.set('scale', this.glMarker.get('scale'));
+    this.glOutline.set('sx', this.glMarker.get('sx'));
+    this.glOutline.set('sy', getSpriteOffsetY(this.shape, glBandSilhouette));
+    if (!this.glOutline.visible) {
+        this.glOutline.visible = true;
+        webglOutlineFeatures.addFeature(this.glOutline);
     }
 };
 

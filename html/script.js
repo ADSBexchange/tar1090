@@ -20,6 +20,8 @@ let tabHidden = false;
 let webgl = false;
 let webglFeatures = new ol.source.Vector();
 let webglLayer;
+let webglOutlineFeatures = new ol.source.Vector();
+let webglOutlineLayer = null;
 let OLMap = null;
 let OLProj = null;
 let OLProjExtent = null;
@@ -2674,6 +2676,9 @@ function webglAddLayer() {
 
         layers.push(webglLayer);
 
+        if (!heatmap && sateNoAltOutlineColor != null)
+            webglAddOutlineLayer(glStyle);
+
         webgl = true;
 
         // only test webgl once in every browser
@@ -2707,6 +2712,28 @@ function webglAddLayer() {
     return success;
 }
 
+// silhouettes below webglLayer icons, used for icons with their own outline color
+function webglAddOutlineLayer(glStyle) {
+    try {
+        webglOutlineLayer = new ol.layer.WebGLPoints({
+            name: 'webglOutlineLayer',
+            type: 'overlay',
+            source: webglOutlineFeatures,
+            declutter: false,
+            zIndex: 199,
+            style: glStyle,
+            renderBuffer: renderBuffer,
+        });
+        layers.push(webglOutlineLayer);
+        webglLayer.on('change:visible', function() {
+            webglOutlineLayer && webglOutlineLayer.setVisible(webglLayer.getVisible());
+        });
+    } catch (error) {
+        console.error(error);
+        webglOutlineLayer = null;
+    }
+}
+
 function webglInit() {
     let init = true;
 
@@ -2734,9 +2761,11 @@ function webglInit() {
                 webgl = false;
                 if (loadFinished) {
                     webglFeatures && webglFeatures.clear();
+                    webglOutlineFeatures.clear();
                     for (let i in g.planesOrdered) {
                         const plane = g.planesOrdered[i];
                         delete plane.glMarker;
+                        delete plane.glOutline;
                     }
                 }
             }
@@ -2858,8 +2887,10 @@ function ol_map_init() {
         if (webgl) {
             if (TrackedAircraftPositions > webglIconMapMoveOpacityCrowdedThreshold) {
                 webglLayer.setOpacity(webglIconMapMoveOpacityCrowded)
+                webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconMapMoveOpacityCrowded);
             } else {
                 webglLayer.setOpacity(webglIconMapMoveOpacity)
+                webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconMapMoveOpacity);
             }
         }
     });
@@ -2867,6 +2898,7 @@ function ol_map_init() {
     OLMap.on('moveend', function(event) {
         checkMovement();
         webgl && webglLayer.setOpacity(webglIconOpacity );
+        webgl && webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconOpacity);
     });
 
     OLMap.on(['click', 'dblclick'], function(evt) {
@@ -6258,6 +6290,7 @@ function mapRefresh(redraw) {
             count++;
             const plane = g.planesOrdered[i];
             delete plane.glMarker;
+            delete plane.glOutline;
             // disable mobile limitations when using webGL
             if (plane.selected || (plane.inView && plane.visible && (!onMobile || webgl || (nMapPlanes < 150 && (!plane.onGround || g.zoomLvl > 10))))) {
                 addToMap.push(plane);
@@ -6271,6 +6304,7 @@ function mapRefresh(redraw) {
         for (let i in g.planesOrdered) {
             const plane = g.planesOrdered[i];
             delete plane.glMarker;
+            delete plane.glOutline;
             addToMap.push(plane);
         }
     }
@@ -6287,6 +6321,7 @@ function mapRefresh(redraw) {
     //console.log('maprefresh(): ' + addToMap.length);
     if (webgl) {
         webglFeatures.clear();
+        webglOutlineFeatures.clear();
     }
 
     for (let i in addToMap) {
