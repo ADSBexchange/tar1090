@@ -382,6 +382,7 @@ HideCols = [
 //jaeroLabel = "ADS-C"; // relabel the ADS-C data if used for other purposes (i.e. HFDL / acars2pos)
 //sateLabel = "SAT-E"; // label for aircraft of type sate
 //sateNoAltColorAlt = 37000; // aircraft of type sate without altitude get the icon color of this altitude (null: unknown altitude color)
+//sateNoAltOutlineColor = '#4d4d4d'; // aircraft of type sate without altitude get this icon outline color, '#rrggbb' (null: normal outline color)
 
 // seenTimeout = 45; // in seconds
 // seenTimeoutMlat = 60; // in seconds
