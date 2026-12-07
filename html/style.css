@@ -831,32 +831,100 @@ table.infoSectionTable tr td {
     object-fit: contain;
 }
 
-#tailvision_link {
-    --TAILVISION_BG: #0e1219;
-    --TAILVISION_FG: #8fe3a5;
-    --TAILVISION_EDGE: #2f6b45;
-    flex-basis: 100%;
-    margin-left: 0;
-    margin-top: calc( 4px * var(--SCALE));
+.mapDestinationLinks {
+    --TAILVISION_ACCENT: #29d682;
+    --AIRPORTS_ACCENT: #9e5be9;
+    --TAILVISION_INK: #0b1a12;
+    --AIRPORTS_INK: #160b24;
+    --DESTINATION_BG: #0e1219;
+    display: flex;
+    flex-wrap: wrap;
+    gap: calc( 6px * var(--SCALE));
+    max-width: calc( 440px * var(--SCALE));
+    margin-left: auto;
+    margin-right: auto;
+    text-align: left;
+}
+
+.destinationLink {
+    --DESTINATION_ACCENT: var(--TAILVISION_ACCENT);
+    --DESTINATION_INK: var(--TAILVISION_INK);
+    position: relative;
+    flex: 1 1 calc( 140px * var(--SCALE));
+    display: flex;
+    align-items: stretch;
+    min-height: calc( 56px * var(--SCALE));
     box-sizing: border-box;
-    line-height: calc( 22px * var(--SCALE));
-    padding: calc( 5px * var(--SCALE)) calc( 10px * var(--SCALE));
+    overflow: hidden;
+    text-decoration: none;
     border-radius: calc( 8px * var(--SCALE));
-    background-color: var(--TAILVISION_BG);
-    color: var(--TAILVISION_FG);
-    box-shadow: inset 0 0 0 1px var(--TAILVISION_EDGE);
+    background-color: var(--DESTINATION_BG);
+    border: 1px solid var(--DESTINATION_ACCENT);
 }
 
-#tailvision_link:hover {
-    box-shadow: inset 0 0 0 1px var(--TAILVISION_FG);
+.destinationLink.hidden {
+    display: none;
 }
 
-#tailvision_link .navLinkIcon {
-    width: calc( 22px * var(--SCALE));
-    height: calc( 22px * var(--SCALE));
-    vertical-align: calc( -6px * var(--SCALE));
-    margin-right: calc( 7px * var(--SCALE));
-    border-radius: calc( 5px * var(--SCALE));
+.destinationLink:hover {
+    box-shadow: 0 0 0 1px var(--DESTINATION_ACCENT);
+}
+
+#airports_link {
+    --DESTINATION_ACCENT: var(--AIRPORTS_ACCENT);
+    --DESTINATION_INK: var(--AIRPORTS_INK);
+}
+
+.destinationTile {
+    position: relative;
+    flex: none;
+    width: calc( 46px * var(--SCALE));
+    overflow: hidden;
+    background-color: var(--DESTINATION_ACCENT);
+    color: var(--DESTINATION_INK);
+}
+
+.destinationIcon {
+    position: absolute;
+    width: calc( 72px * var(--SCALE));
+    height: calc( 72px * var(--SCALE));
+    left: calc( -14px * var(--SCALE));
+    top: calc( -6px * var(--SCALE));
+}
+
+#tailvision_link .destinationIcon {
+    mix-blend-mode: multiply;
+}
+
+#airports_link .destinationIcon {
+    left: calc( -18px * var(--SCALE));
+    top: calc( -2px * var(--SCALE));
+    transform: rotate(-35deg);
+}
+
+.destinationText {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    padding: calc( 6px * var(--SCALE)) calc( 7px * var(--SCALE));
+}
+
+.destinationTitle {
+    display: block;
+    font-weight: bold;
+    font-size: calc( 14px * var(--SCALE));
+    line-height: calc( 18px * var(--SCALE));
+    white-space: nowrap;
+    color: var(--DESTINATION_ACCENT);
+}
+
+.destinationDescription {
+    display: block;
+    font-size: calc( 11.5px * var(--SCALE));
+    line-height: calc( 14px * var(--SCALE));
+    color: var(--TXTCOLOR3);
+    margin-top: calc( 2px * var(--SCALE));
 }
 .infoBlockTitleText {
     font-weight: bold;
