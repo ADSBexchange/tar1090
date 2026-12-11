@@ -57,6 +57,7 @@
       let js=w.document.createElement('script'); js.type = 'text/javascript';
       js.src='https://a.pub.network/adsbexchange-com/pubfig.min.js';js.id='freestarjs';
       head.appendChild(js, head);
+      freestar.queue.push(function () { freestar.newVideo('FreeStarVideoAdContainer_Slider_mw'); });
     };
     </script>
     <!-- end freestar -->
