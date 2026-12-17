@@ -27,8 +27,13 @@ function memoryStorage(initial) {
 // `silentKey` sets turnstileSilentSiteKey; `onSilentExecute` replaces the silent
 // widget's challenge, which passes at once by default.
 // `protocol` sets location.protocol; every document.cookie write is recorded.
-function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = false, cookieEnabled, cookiesKept = true, clock, silentKey, onSilentExecute, protocol = "https:" } = {}) {
+// `deviceAhead` (ms) gives the token response a Date header: the device clock
+// minus that much. Without it the response has no Date header.
+// Listeners for focus and visibilitychange are kept in `listeners`.
+function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = false, cookieEnabled, cookiesKept = true, clock, silentKey, onSilentExecute, protocol = "https:", deviceAhead } = {}) {
   const calls = { scripts: 0, executes: 0, silentExecutes: 0, posts: 0, bodies: [], cookieWrites: [] };
+  const listeners = [];
+  const deviceNow = () => (clock ? clock.t : Date.now());
   const timers = [];
   const elements = [];
   let renderOptions = null;
@@ -37,7 +42,7 @@ function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = fals
     turnstileSiteKey: "0xSITEKEY",
     turnstileSilentSiteKey: silentKey,
     localStorage: storage,
-    Date: clock ? { now: () => clock.t } : Date,
+    Date: clock ? { now: () => clock.t, parse: Date.parse } : Date,
     JSON,
     Promise,
     parseInt,
@@ -48,7 +53,12 @@ function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = fals
     fetch: (_url, init) => {
       calls.posts++;
       calls.bodies.push(JSON.parse(init.body));
-      return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, exp: mintExp }) });
+      const date = deviceAhead === undefined ? null : new Date(deviceNow() - deviceAhead).toUTCString();
+      return Promise.resolve({
+        ok: true,
+        headers: { get: (name) => (name === "Date" ? date : null) },
+        json: () => Promise.resolve({ ok: true, exp: mintExp }),
+      });
     },
     turnstile: {
       render: (_el, opts) => {
@@ -80,11 +90,14 @@ function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = fals
     },
     getElementById: () => null,
     createElement: () => {
-      const el = { style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} };
+      const el = {
+        style: {}, setAttribute: () => {}, appendChild: () => {},
+        addEventListener: (type, fn) => { if (type === "click") el.click = fn; },
+      };
       elements.push(el);
       return el;
     },
-    addEventListener: () => {},
+    addEventListener: (type, fn) => listeners.push({ type, fn }),
     hidden: false,
   };
   let jar = "";
@@ -97,13 +110,13 @@ function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = fals
       jar = /Max-Age=0/.test(v) ? "" : pair;
     },
   });
-  ctx.addEventListener = () => {};
+  ctx.addEventListener = (type, fn) => listeners.push({ type, fn });
   ctx.location = { protocol };
   if (cookieEnabled !== undefined) ctx.navigator = { cookieEnabled };
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(SOURCE, ctx);
-  return { ctx, calls, timers, elements };
+  return { ctx, calls, timers, elements, listeners };
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -238,22 +251,153 @@ test("a refusal right after a mint retries without minting again", async () => {
   assert.strictEqual(calls.posts, 1);
 });
 
-test("a third mint inside two minutes shows the cookie message and stops minting", async () => {
+const retryOf = (elements) => elements.find((el) => el.textContent === "Retry");
+
+// Three refusal-driven mints 15 s apart after the load-time mint.
+async function reachStuck(ctx, clock) {
+  await ctx.globeTokenReady;
+  for (let i = 0; i < 3; i++) {
+    clock.t += 15000;
+    await ctx.globeEnsureToken(true);
+  }
+}
+
+test("a third refusal-driven mint inside two minutes shows the retry card and stops minting", async () => {
   const storage = memoryStorage();
   const clock = { t: Date.now() };
   const { ctx, calls, elements } = loadGate({ storage, mintExp: nowSec() + 3600, clock });
   await ctx.globeTokenReady;
-  clock.t += 15000;
-  await ctx.globeEnsureToken(true);
+  for (let i = 0; i < 2; i++) {
+    clock.t += 15000;
+    await ctx.globeEnsureToken(true);
+  }
   assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
   clock.t += 15000;
   await ctx.globeEnsureToken(true);
-  assert.strictEqual(calls.posts, 3);
+  assert.strictEqual(calls.posts, 4);
   assert.strictEqual(overlayOf(elements).style.visibility, "visible");
-  assert.match(hintOf(elements), /not keeping this site's cookies/);
+  assert.match(hintOf(elements), /Verification kept being refused/);
+  assert.doesNotMatch(hintOf(elements), /not keeping this site's cookies/);
+  assert.strictEqual(retryOf(elements).style.display, "inline-block");
   clock.t += 15000;
   await ctx.globeEnsureToken(true);
-  assert.strictEqual(calls.executes, 3);
+  assert.strictEqual(calls.executes, 4);
+});
+
+test("refusal-driven mints further apart than two minutes do not stop the gate", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  await ctx.globeTokenReady;
+  for (let i = 0; i < 4; i++) {
+    clock.t += 61000;
+    await ctx.globeEnsureToken(true);
+  }
+  assert.strictEqual(calls.posts, 5);
+  assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
+});
+
+test("scheduled, backoff and focus mints do not count towards the stuck card", async () => {
+  // Every mint answers with an expiry already inside the margin, so each one
+  // schedules the next a minute later; focus events mint in between.
+  const clock = { t: Date.now() };
+  const { ctx, calls, timers, elements, listeners } = loadGate({
+    storage: memoryStorage(), mintExp: Math.floor(clock.t / 1000) + 60, clock,
+  });
+  await ctx.globeTokenReady;
+  const focus = listeners.find((l) => l.type === "focus").fn;
+  for (let i = 0; i < 3; i++) {
+    clock.t += 20000;
+    focus();
+    await ctx.globeEnsureToken(false);
+    clock.t += 20000;
+    timers[timers.length - 1].fn();
+    await ctx.globeEnsureToken(false);
+  }
+  assert.ok(calls.posts >= 6, String(calls.posts));
+  assert.notStrictEqual(overlayOf(elements).style.visibility, "visible");
+});
+
+test("a refusal right after a scheduled mint still retries without minting", async () => {
+  const clock = { t: Date.now() };
+  const storage = memoryStorage({ [STORAGE_KEY]: String(Math.floor(clock.t / 1000) + 1800) });
+  const { ctx, calls, timers } = loadGate({ storage, mintExp: Math.floor(clock.t / 1000) + 3600, clock });
+  await ctx.globeTokenReady;
+  clock.t += 1500 * 1000;
+  storage.data[STORAGE_KEY] = String(Math.floor(clock.t / 1000) + 60);
+  timers.find((t) => t.ms > 60 * 1000).fn();
+  await ctx.globeEnsureToken(false);
+  assert.strictEqual(calls.posts, 1);
+  clock.t += 3000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(calls.posts, 1);
+});
+
+test("Retry hides the card, mints at once and counts refusals afresh", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  await reachStuck(ctx, clock);
+  assert.strictEqual(calls.posts, 4);
+  clock.t += 15000;
+  retryOf(elements).click();
+  await ctx.globeEnsureToken(false);
+  assert.strictEqual(calls.posts, 5);
+  assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
+  clock.t += 15000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(calls.posts, 6);
+  assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
+});
+
+for (const [label, ahead] of [["2 h fast", 2 * 3600 * 1000], ["2 h slow", -2 * 3600 * 1000]]) {
+  test(`a device clock ${label} schedules the refresh 5 minutes before the server expiry`, async () => {
+    const clock = { t: Math.floor(Date.now() / 1000) * 1000 };
+    const serverSec = Math.floor((clock.t - ahead) / 1000);
+    const storage = memoryStorage();
+    const { ctx, calls, timers, listeners } = loadGate({ storage, mintExp: serverSec + 3600, clock, deviceAhead: ahead });
+    await ctx.globeTokenReady;
+    assert.strictEqual(calls.posts, 1);
+    assert.strictEqual(storage.data["globeTurnstileClockOffset"], String(-ahead));
+    assert.strictEqual(timers[timers.length - 1].ms, 55 * 60 * 1000);
+    const focus = listeners.find((l) => l.type === "focus").fn;
+    const visible = listeners.find((l) => l.type === "visibilitychange").fn;
+    for (let i = 0; i < 54; i++) {
+      clock.t += 60000;
+      focus();
+      visible();
+    }
+    await ctx.globeEnsureToken(false);
+    assert.strictEqual(calls.posts, 2, "only the explicit call above mints");
+  });
+
+  test(`a device clock ${label} adopts a stored session with its stored offset`, async () => {
+    const clock = { t: Math.floor(Date.now() / 1000) * 1000 };
+    const serverSec = Math.floor((clock.t - ahead) / 1000);
+    const storage = memoryStorage({ [STORAGE_KEY]: String(serverSec + 1800), globeTurnstileClockOffset: String(-ahead) });
+    const { ctx, calls, timers } = loadGate({ storage, clock, deviceAhead: ahead });
+    await ctx.globeTokenReady;
+    assert.strictEqual(calls.posts, 0);
+    assert.strictEqual(timers.find((t) => t.ms > 60 * 1000).ms, 25 * 60 * 1000);
+  });
+}
+
+test("without a Date header the expiry is compared with the device clock", async () => {
+  const clock = { t: Math.floor(Date.now() / 1000) * 1000 };
+  const storage = memoryStorage();
+  const { ctx, timers } = loadGate({ storage, mintExp: clock.t / 1000 + 3600, clock });
+  await ctx.globeTokenReady;
+  assert.strictEqual(storage.data["globeTurnstileClockOffset"], "0");
+  assert.strictEqual(timers[timers.length - 1].ms, 55 * 60 * 1000);
+});
+
+test("an unparsable or implausible stored offset is ignored", async () => {
+  for (const bad of ["abc", "", String(1e15), "Infinity"]) {
+    const clock = { t: Math.floor(Date.now() / 1000) * 1000 };
+    const storage = memoryStorage({ [STORAGE_KEY]: String(clock.t / 1000 + 1800), globeTurnstileClockOffset: bad });
+    const { ctx, calls, timers } = loadGate({ storage, clock });
+    await ctx.globeTokenReady;
+    assert.strictEqual(calls.posts, 0, bad);
+    assert.strictEqual(timers.find((t) => t.ms > 60 * 1000).ms, 25 * 60 * 1000, bad);
+  }
 });
 
 test("a browser with cookies off gets the cookie message without a challenge", async () => {

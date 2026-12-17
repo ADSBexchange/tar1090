@@ -14,6 +14,13 @@
 // the first gated request is refused and its 403 handler re-mints through
 // globeEnsureToken, which ignores the stored value.
 //
+// The expiry is in server time. The token response's Date header gives the
+// server's clock; its difference from the device clock is stored beside the
+// expiry (globeTurnstileClockOffset, ms), and every expiry check adds it to
+// Date.now(). The refresh is then due at the server TTL minus the time since
+// the page received it, whatever the device clock says. Without the header
+// the offset is 0.
+//
 // A page that sets `turnstileGateLazy = true` before this script skips the
 // load-time mint and sends its requests with whatever cookie the browser
 // already holds, minting only when one of them is refused (a 403 handler calls
@@ -49,14 +56,19 @@ var globeTokenReady;
     var REFRESH_MARGIN_MS = 5 * 60 * 1000; // re-mint 5 min before expiry
     var RETRY_DELAY_MS = 60 * 1000;        // back off after a failed attempt
     const ATTEMPT_TIMEOUT_MS = 30 * 1000;  // limit on a silent challenge
-    // This many successful mints inside the window means the browser is not
-    // keeping the cookie: each mint is followed by a refused request.
+    // This many successful mints made after a refused request, inside the
+    // window, stop minting and show a card with a Retry button. Scheduled,
+    // backoff and focus/visibility mints do not count.
     const STUCK_MINTS = 3;
     const STUCK_WINDOW_MS = 2 * 60 * 1000;
     // A refusal this soon after a mint is a request sent before the cookie was
     // set; its retry carries the new cookie, so no new mint is needed.
     const RECENT_MINT_MS = 10 * 1000;
     const EXP_STORAGE_KEY = 'globeTurnstileExp';
+    // Server clock minus device clock in ms, measured at the mint that stored
+    // the expiry. Beyond MAX_CLOCK_OFFSET_MS it is ignored (offset 0).
+    const OFFSET_STORAGE_KEY = 'globeTurnstileClockOffset';
+    const MAX_CLOCK_OFFSET_MS = 100 * 365 * 86400 * 1000;
 
     var enabled = false;
     var enforce = false;
@@ -70,10 +82,13 @@ var globeTokenReady;
     let silentAttempt = null;  // { resolve, reject, timer } for the silent widget
     var attempt = null;      // { settle, timer } for the challenge currently running
     var inFlight = null;
-    let stopped = false;     // a stuck state is on screen; no further challenges
-    let mintTimes = [];
+    let stopped = false;     // a failure card is on screen; no further challenges
+    let lastMintAt = 0;      // last successful mint of any kind, for RECENT_MINT_MS
+    let forcedMintTimes = []; // successful mints made after a refusal, for STUCK_MINTS
+    let forcedPending = false; // a refusal asked for the mint running or about to run
     var refreshTimer = null;
     var tokenExp = 0;
+    let clockOffsetMs = 0;   // server clock minus device clock, for tokenExp
     var readyResolvedOnce = false;
     var resolveReady;
 
@@ -100,9 +115,10 @@ var globeTokenReady;
     // dismiss control: gated data cannot load until the check passes. If the
     // check fails while the overlay is up, the card says so and offers a reload.
     // Each card carries a short hint on why the check appears and what helps.
-    // Two states that another challenge cannot fix also show the failure card
-    // and stop minting: the browser not keeping the cookie, and the Turnstile
-    // script failing to load.
+    // Three states also show the failure card and stop minting: the cookie
+    // probe failing at load and the Turnstile script failing to load, which
+    // stay until a reload, and repeated refusals after minting, which offer a
+    // Retry that verifies again in place.
     //
     // On the globe the overlay covers only the map, below the in-map ad
     // (#tracking_leaderboard_container, z-index 99), so no ad slot is dimmed or
@@ -116,6 +132,7 @@ var globeTokenReady;
     let cardContainer = null;
     let cardHint = null;
     let reloadButton = null;
+    let retryButton = null;
     let awaitingTick = false;  // Turnstile is showing its checkbox
 
     function buildOverlay() {
@@ -163,10 +180,19 @@ var globeTokenReady;
         });
         reloadButton.addEventListener('click', () => window.location.reload());
 
+        retryButton = document.createElement('button');
+        retryButton.type = 'button';
+        retryButton.textContent = 'Retry';
+        Object.assign(retryButton.style, {
+            padding: '6px 16px', fontSize: '14px', cursor: 'pointer', display: 'none', marginRight: '8px'
+        });
+        retryButton.addEventListener('click', retryAfterStop);
+
         showCheckCard();
         card.appendChild(cardTitle);
         card.appendChild(cardText);
         card.appendChild(cardContainer);
+        card.appendChild(retryButton);
         card.appendChild(reloadButton);
         card.appendChild(cardHint);
         overlay.appendChild(card);
@@ -182,6 +208,11 @@ var globeTokenReady;
         'this site, then reload.';
     const BLOCKED_HINT = 'The verification script from challenges.cloudflare.com did not load. ' +
         'Allow it in your ad or script blocker, then reload.';
+    const STUCK_HINT = 'Verification kept being refused. If this keeps happening, try turning ' +
+        'off your VPN or switching servers, or updating your browser.';
+    const FAILED_TITLE = 'Flight data could not be verified';
+    const RELOAD_TEXT = 'Reload the page to try again.';
+    const STUCK_TEXT = 'Try again, or reload the page.';
 
     function showCheckCard() {
         cardTitle.textContent = 'Quick check before we load flight data';
@@ -189,14 +220,16 @@ var globeTokenReady;
         cardHint.textContent = CHECK_HINT;
         cardContainer.style.display = 'flex';
         reloadButton.style.display = 'none';
+        retryButton.style.display = 'none';
     }
 
-    function showFailedCard(hint) {
-        cardTitle.textContent = 'Flight data could not be verified';
-        cardText.textContent = 'Reload the page to try again.';
+    function showFailedCard(hint, text, retry) {
+        cardTitle.textContent = FAILED_TITLE;
+        cardText.textContent = text || RELOAD_TEXT;
         cardHint.textContent = hint || FAILED_HINT;
         cardContainer.style.display = 'none';
         reloadButton.style.display = 'inline-block';
+        retryButton.style.display = retry ? 'inline-block' : 'none';
     }
 
     function overlayVisible() {
@@ -221,21 +254,37 @@ var globeTokenReady;
     }
 
     // Shows the failure card with `hint` and stops minting until the page is
-    // reloaded, for states another challenge cannot fix.
-    function stopWithCard(hint) {
+    // reloaded, or until Retry when `retry` is set.
+    function stopWithCard(hint, text, retry) {
         stopped = true;
         if (refreshTimer) clearTimeout(refreshTimer);
         if (!overlay) buildOverlay();
-        showFailedCard(hint);
+        showFailedCard(hint, text, retry);
         showOverlay();
         settleReadyOnce();
     }
 
+    // Retry on the stuck card: the refusal count starts again and a new mint
+    // runs now.
+    function retryAfterStop() {
+        if (!stopped) return Promise.resolve();
+        stopped = false;
+        forcedMintTimes = [];
+        forcedPending = false;
+        hideOverlay();
+        writeStoredExp(0);
+        return doMint();
+    }
+
+    // Counts a mint towards the stuck rule only when a refusal asked for it.
     function noteMint() {
         const now = Date.now();
-        mintTimes = mintTimes.filter((t) => now - t < STUCK_WINDOW_MS);
-        mintTimes.push(now);
-        if (mintTimes.length >= STUCK_MINTS) stopWithCard(COOKIE_HINT);
+        lastMintAt = now;
+        if (!forcedPending) return;
+        forcedPending = false;
+        forcedMintTimes = forcedMintTimes.filter((t) => now - t < STUCK_WINDOW_MS);
+        forcedMintTimes.push(now);
+        if (forcedMintTimes.length >= STUCK_MINTS) stopWithCard(STUCK_HINT, STUCK_TEXT, true);
     }
 
     // A check that fails while the visitor can see the card replaces the
@@ -400,33 +449,76 @@ var globeTokenReady;
         }
     }
 
-    function writeStoredExp(expEpochSec) {
+    function writeStoredExp(expEpochSec, offsetMs) {
         try {
-            if (expEpochSec) localStorage.setItem(EXP_STORAGE_KEY, String(expEpochSec));
-            else localStorage.removeItem(EXP_STORAGE_KEY);
+            if (expEpochSec) {
+                localStorage.setItem(OFFSET_STORAGE_KEY, String(offsetMs || 0));
+                localStorage.setItem(EXP_STORAGE_KEY, String(expEpochSec));
+            } else {
+                localStorage.removeItem(EXP_STORAGE_KEY);
+                localStorage.removeItem(OFFSET_STORAGE_KEY);
+            }
         } catch (e) {
             // ignore
         }
     }
 
-    function hasLifeLeft(expEpochSec) {
-        return expEpochSec * 1000 - Date.now() > REFRESH_MARGIN_MS;
+    // A clock offset in ms, or null when `value` is not a number within
+    // MAX_CLOCK_OFFSET_MS.
+    function plausibleOffset(value) {
+        return Number.isFinite(value) && Math.abs(value) <= MAX_CLOCK_OFFSET_MS ? Math.round(value) : null;
+    }
+
+    function readStoredOffset() {
+        try {
+            const raw = localStorage.getItem(OFFSET_STORAGE_KEY);
+            if (raw === null || String(raw).trim() === '') return null;
+            return plausibleOffset(Number(raw));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Server clock minus device clock from the token response's Date header,
+    // or 0 when it is absent, unparsable or implausible.
+    function offsetFromResponse(resp) {
+        const header = resp && resp.headers && typeof resp.headers.get === 'function'
+            ? resp.headers.get('Date') : null;
+        const serverTime = header ? Date.parse(header) : NaN;
+        if (!Number.isFinite(serverTime)) return 0;
+        const offset = plausibleOffset(serverTime - Date.now());
+        return offset === null ? 0 : offset;
+    }
+
+    // The session's life left in ms: its server-time expiry against the device
+    // clock plus the offset.
+    function msLeft(expEpochSec, offsetMs) {
+        return expEpochSec * 1000 - (Date.now() + offsetMs);
+    }
+
+    function hasLifeLeft(expEpochSec, offsetMs) {
+        return msLeft(expEpochSec, offsetMs) > REFRESH_MARGIN_MS;
     }
 
     // Adopts an expiry stored by an earlier page load or another tab when it
     // still has life left. Returns whether it did, i.e. whether a mint can be
-    // skipped.
+    // skipped. The stored offset goes with it; without one (written by a
+    // version that stores none) the page's own is used.
     function adoptStoredExp() {
         const stored = readStoredExp();
-        if (!stored || !hasLifeLeft(stored)) return false;
-        scheduleRefresh(stored);
+        if (!stored) return false;
+        const storedOffset = readStoredOffset();
+        const offset = storedOffset === null ? clockOffsetMs : storedOffset;
+        if (!hasLifeLeft(stored, offset)) return false;
+        scheduleRefresh(stored, offset);
         return true;
     }
 
-    function scheduleRefresh(expEpochSec) {
+    function scheduleRefresh(expEpochSec, offsetMs) {
         tokenExp = expEpochSec;
+        clockOffsetMs = offsetMs;
         if (refreshTimer) clearTimeout(refreshTimer);
-        var msUntil = (expEpochSec * 1000) - Date.now() - REFRESH_MARGIN_MS;
+        var msUntil = msLeft(expEpochSec, offsetMs) - REFRESH_MARGIN_MS;
         if (msUntil < 0) msUntil = RETRY_DELAY_MS;
         refreshTimer = setTimeout(function () {
             // Another tab may have refreshed the shared cookie in the meantime.
@@ -439,7 +531,7 @@ var globeTokenReady;
     function refreshIfDue() {
         if (!enabled) return;
         if (lazy && !tokenExp) return;
-        if (tokenExp && hasLifeLeft(tokenExp)) return;
+        if (tokenExp && hasLifeLeft(tokenExp, clockOffsetMs)) return;
         if (adoptStoredExp()) return;
         doMint();
     }
@@ -463,18 +555,21 @@ var globeTokenReady;
         }).then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (data) {
                 if (resp.ok && data && data.ok && data.exp) {
-                    writeStoredExp(data.exp);
-                    scheduleRefresh(data.exp);
+                    const offset = offsetFromResponse(resp);
+                    writeStoredExp(data.exp, offset);
+                    scheduleRefresh(data.exp, offset);
                     noteMint();
                 } else {
                     // Config/verification problem: retry later without wedging the
                     // page. A request that needs a cookie surfaces a 403, which
                     // re-triggers a mint.
+                    forcedPending = false;
                     backoff();
                 }
                 return data;
             });
         }).catch(function () {
+            forcedPending = false;
             backoff();
         }).then(function (v) {
             inFlight = null;
@@ -489,10 +584,12 @@ var globeTokenReady;
 
     window.globeEnsureToken = function (force) {
         if (!enabled) return Promise.resolve();
-        if (force && mintTimes.length && Date.now() - mintTimes[mintTimes.length - 1] < RECENT_MINT_MS) {
+        if (force && lastMintAt && Date.now() - lastMintAt < RECENT_MINT_MS) {
             return Promise.resolve();
         }
         if (force) {
+            if (stopped) return Promise.resolve();
+            forcedPending = true;
             // The caller was refused, so the stored expiry describes a cookie
             // the server no longer accepts.
             writeStoredExp(0);
