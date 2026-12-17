@@ -533,12 +533,14 @@ function loadHeatChunk(retryNum) {
         loadHeatChunk();
     });}
     {req.fail(function(jqxhr, status, error) {
-        // 403: re-mint the access token once and re-request this chunk.
+        // The gate's 403: re-mint the access token once and re-request this
+        // chunk. Any other 403 is handled as a failed chunk.
         const num = this.num;
         if (jqxhr && jqxhr.status === 403 && !heatmapGateRetried[num]) {
             heatmapGateRetried[num] = true;
             heatmapWhenGateReady(function() {
                 if (typeof globeGateActive != 'function' || !globeGateActive()
+                    || typeof globeGateRefusal != 'function' || !globeGateRefusal(jqxhr)
                     || typeof globeEnsureToken != 'function') {
                     loadHeatChunk();
                     return;

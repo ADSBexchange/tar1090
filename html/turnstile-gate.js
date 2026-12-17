@@ -14,6 +14,35 @@
 // the first gated request is refused and its 403 handler re-mints through
 // globeEnsureToken, which ignores the stored value.
 //
+// The expiry is in server time. The token response's Date header gives the
+// server's clock; its difference from the device clock is stored beside the
+// expiry (globeTurnstileClockOffset, ms), and every expiry check adds it to
+// Date.now(). The refresh is then due at the server TTL minus the time since
+// the page received it, whatever the device clock says. Without the header
+// the offset is 0. Each token request also sends the device clock as
+// `clientNow` (ms).
+//
+// No renewal but a refusal's runs sooner than MIN_RENEW_MS after a successful
+// mint, whatever a clock comparison says. The device time of the last mint is
+// stored beside the expiry (globeTurnstileMintAt), so a reload or another tab
+// within that time adopts the session too.
+//
+// Only a mint the visitor caused (a refused request for gated data, or Retry)
+// may show the checkbox. Any other mint (load, refresh, backoff, the stuck
+// state's own retry, a refused live poll) gives up when Turnstile wants a
+// tick, and waits for the next attempt.
+//
+// The server marks each refusal it issues for the gate with the response
+// header `X-Globe-Gate: refused`, and each token answer carries
+// `refusalMarker: true`. Once the page has seen either, only a marked 403
+// re-mints and counts towards the stop rule (globeGateRefusal); an unmarked
+// 403 goes to the caller's normal error handling. Until then every 403 counts
+// as the gate's. The mode is kept in memory only, and each token answer sets
+// it again.
+//
+// The stuck notice names what was refused: live flight data when one of the
+// counted refusals came from the live poll, flight history otherwise.
+//
 // A page that sets `turnstileGateLazy = true` before this script skips the
 // load-time mint and sends its requests with whatever cookie the browser
 // already holds, minting only when one of them is refused (a 403 handler calls
@@ -35,7 +64,11 @@
 // Exports (globals, since tar1090 has no module system):
 //   globeTokenReady          - Promise, resolves once an initial token attempt
 //                           settles (or immediately when disabled)
-//   globeEnsureToken(force)  - Promise, mint a token now (called on a 403)
+//   globeEnsureToken(force, quiet, refused) - Promise, mint a token now
+//                           (called on a 403); `quiet` keeps the checkbox from
+//                           showing; `refused` is 'live' for the live poll
+//   globeGateRefusal(res)    - bool, whether a refused response (a jqXHR or a
+//                           fetch Response) is the gate's and worth a mint
 //   globeGateActive()        - bool, whether the gate is active on this page
 //   globeEnforcing()         - bool, whether access should block on a token
 
@@ -47,16 +80,35 @@ var globeTokenReady;
     var TOKEN_ENDPOINT = '/turnstile-token';
     var TURNSTILE_API = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
     var REFRESH_MARGIN_MS = 5 * 60 * 1000; // re-mint 5 min before expiry
+    // The session the server issues. No renewal that a refusal did not ask for
+    // runs sooner than MIN_RENEW_MS after a successful mint, so a device clock
+    // that makes every expiry look past still renews once per session.
+    const SESSION_TTL_MS = 60 * 60 * 1000;
+    const MIN_RENEW_MS = SESSION_TTL_MS - 2 * REFRESH_MARGIN_MS;
     var RETRY_DELAY_MS = 60 * 1000;        // back off after a failed attempt
     const ATTEMPT_TIMEOUT_MS = 30 * 1000;  // limit on a silent challenge
-    // This many successful mints inside the window means the browser is not
-    // keeping the cookie: each mint is followed by a refused request.
+    // This many successful mints made after a refused request, inside the
+    // window, stop minting and show a one-line notice with a Retry button.
+    // Scheduled, backoff and focus/visibility mints do not count.
     const STUCK_MINTS = 3;
     const STUCK_WINDOW_MS = 2 * 60 * 1000;
+    // After that stop the gate retries by itself after the first wait, and
+    // after each later stop waits the next, the last repeating. A scheduled
+    // refresh that mints starts the list again.
+    const AUTO_RETRY_DELAYS_MS = [5, 15, 30, 60].map((min) => min * 60 * 1000);
     // A refusal this soon after a mint is a request sent before the cookie was
     // set; its retry carries the new cookie, so no new mint is needed.
     const RECENT_MINT_MS = 10 * 1000;
     const EXP_STORAGE_KEY = 'globeTurnstileExp';
+    // Server clock minus device clock in ms, measured at the mint that stored
+    // the expiry. Beyond MAX_CLOCK_OFFSET_MS it is ignored (offset 0).
+    const OFFSET_STORAGE_KEY = 'globeTurnstileClockOffset';
+    // Device clock (epoch ms) at the mint that stored the expiry.
+    const MINT_AT_STORAGE_KEY = 'globeTurnstileMintAt';
+    const MAX_CLOCK_OFFSET_MS = 100 * 365 * 86400 * 1000;
+    // The header, and its value, on every refusal the gate issues.
+    const REFUSAL_HEADER = 'X-Globe-Gate';
+    const REFUSAL_VALUE = 'refused';
 
     var enabled = false;
     var enforce = false;
@@ -70,10 +122,23 @@ var globeTokenReady;
     let silentAttempt = null;  // { resolve, reject, timer } for the silent widget
     var attempt = null;      // { settle, timer } for the challenge currently running
     var inFlight = null;
-    let stopped = false;     // a stuck state is on screen; no further challenges
-    let mintTimes = [];
+    let stopped = false;     // a failure card or the stuck notice is on screen; no further challenges
+    let stuck = false;       // the stop is the stuck one, which Retry and the timer can leave
+    let autoRetryTimer = null;
+    let autoRetryStep = 0;   // index into AUTO_RETRY_DELAYS_MS for the next stuck stop
+    let retryMint = false;   // the mint now running was started by a retry
+    let lastMintOk = false;  // whether the last mint attempt minted a session
+    let mayAsk = false;      // the mint now running may show the checkbox
+    let renewFloor = 0;      // device time before which only a refusal mints
+    let lastMintAt = 0;      // last successful mint of any kind, for RECENT_MINT_MS
+    let forcedMints = [];    // { at, refused } of mints made after a refusal, for STUCK_MINTS
+    let forcedPending = false; // a refusal asked for the mint running or about to run
+    let pendingRefused = 'history'; // what the refusals behind the pending mint held back
+    let stuckRefused = 'history';   // what the stuck notice says is paused
+    let markerMode = false;  // the server marks its refusals: only a marked 403 is the gate's
     var refreshTimer = null;
     var tokenExp = 0;
+    let clockOffsetMs = 0;   // server clock minus device clock, for tokenExp
     var readyResolvedOnce = false;
     var resolveReady;
 
@@ -100,9 +165,15 @@ var globeTokenReady;
     // dismiss control: gated data cannot load until the check passes. If the
     // check fails while the overlay is up, the card says so and offers a reload.
     // Each card carries a short hint on why the check appears and what helps.
-    // Two states that another challenge cannot fix also show the failure card
-    // and stop minting: the browser not keeping the cookie, and the Turnstile
-    // script failing to load.
+    // Two states also show the failure card and stop minting until a reload:
+    // the cookie probe failing at load and the Turnstile script failing to load.
+    //
+    // Repeated refusals after minting stop minting too, but show a one-line
+    // notice at the top of the map instead, which takes clicks only on itself
+    // and offers Retry; the gate also retries by itself, quietly. The notice
+    // goes as soon as a retry mints a session. The live feed needs no session,
+    // so the map keeps updating, and the gated requests (historical traces, the
+    // heatmap, replay, flight activity) fail as they would without the gate.
     //
     // On the globe the overlay covers only the map, below the in-map ad
     // (#tracking_leaderboard_container, z-index 99), so no ad slot is dimmed or
@@ -116,7 +187,10 @@ var globeTokenReady;
     let cardContainer = null;
     let cardHint = null;
     let reloadButton = null;
+    let retryButton = null;
     let awaitingTick = false;  // Turnstile is showing its checkbox
+    let notice = null;
+    let noticeText = null;
 
     function buildOverlay() {
         overlay = document.createElement('div');
@@ -182,6 +256,12 @@ var globeTokenReady;
         'this site, then reload.';
     const BLOCKED_HINT = 'The verification script from challenges.cloudflare.com did not load. ' +
         'Allow it in your ad or script blocker, then reload.';
+    const FAILED_TITLE = 'Flight data could not be verified';
+    const RELOAD_TEXT = 'Reload the page to try again.';
+    const PAUSED_TEXTS = {
+        live: 'Live flight data is paused.',
+        history: 'Flight history is paused.'
+    };
 
     function showCheckCard() {
         cardTitle.textContent = 'Quick check before we load flight data';
@@ -192,11 +272,66 @@ var globeTokenReady;
     }
 
     function showFailedCard(hint) {
-        cardTitle.textContent = 'Flight data could not be verified';
-        cardText.textContent = 'Reload the page to try again.';
+        cardTitle.textContent = FAILED_TITLE;
+        cardText.textContent = RELOAD_TEXT;
         cardHint.textContent = hint || FAILED_HINT;
         cardContainer.style.display = 'none';
         reloadButton.style.display = 'inline-block';
+    }
+
+    // The stuck notice: one line and Retry, top centre of the map, clear of the
+    // in-map ad at the bottom right, and of the whole page without a map.
+    function buildNotice() {
+        notice = document.createElement('div');
+        notice.id = 'turnstile-gate-notice';
+        notice.setAttribute('role', 'status');
+        notice.setAttribute('aria-live', 'polite');
+        const map = document.getElementById('map_container');
+        Object.assign(notice.style, {
+            position: map ? 'absolute' : 'fixed',
+            zIndex: map ? MAP_OVERLAY_Z : PAGE_OVERLAY_Z, display: 'none',
+            alignItems: 'center', gap: '10px',
+            width: 'max-content', boxSizing: 'border-box',
+            padding: '6px 8px 6px 12px', borderRadius: '6px', background: '#fff', color: '#222',
+            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.35)', fontFamily: 'sans-serif',
+            fontSize: '13px', lineHeight: '1.4', textAlign: 'left'
+        });
+        noticeText = document.createElement('span');
+        noticeText.textContent = PAUSED_TEXTS.history;
+        retryButton = document.createElement('button');
+        retryButton.type = 'button';
+        retryButton.textContent = 'Retry';
+        Object.assign(retryButton.style, { padding: '2px 12px', fontSize: '13px', cursor: 'pointer' });
+        retryButton.addEventListener('click', function () {
+            retryButton.disabled = true;
+            return retryAfterStop(true).then(function (ok) {
+                retryButton.disabled = false;
+                return ok;
+            });
+        });
+        notice.appendChild(noticeText);
+        notice.appendChild(retryButton);
+        (map || document.body).appendChild(notice);
+    }
+
+    // A narrow map (a phone) has its buttons along the top and down the right
+    // edge: the notice goes below the top row and left of the column.
+    function placeNotice() {
+        const narrow = (notice.parentNode && notice.parentNode.clientWidth || 0) < 600;
+        Object.assign(notice.style, narrow
+            ? { top: '44px', left: '10px', transform: 'none', maxWidth: 'calc(100% - 60px)' }
+            : { top: '10px', left: '50%', transform: 'translateX(-50%)', maxWidth: 'min(420px, calc(100% - 20px))' });
+    }
+
+    function showNotice() {
+        if (!notice) buildNotice();
+        noticeText.textContent = PAUSED_TEXTS[stuckRefused];
+        placeNotice();
+        notice.style.display = 'flex';
+    }
+
+    function hideNotice() {
+        if (notice) notice.style.display = 'none';
     }
 
     function overlayVisible() {
@@ -210,6 +345,11 @@ var globeTokenReady;
     }
 
     function onBeforeInteractive() {
+        // A mint the visitor did not cause gives up rather than ask.
+        if (!mayAsk) {
+            settleAttempt(new Error('turnstile wants a tick'));
+            return;
+        }
         awaitingTick = true;
         if (overlay) showCheckCard();
         showOverlay();
@@ -221,7 +361,7 @@ var globeTokenReady;
     }
 
     // Shows the failure card with `hint` and stops minting until the page is
-    // reloaded, for states another challenge cannot fix.
+    // reloaded.
     function stopWithCard(hint) {
         stopped = true;
         if (refreshTimer) clearTimeout(refreshTimer);
@@ -231,11 +371,61 @@ var globeTokenReady;
         settleReadyOnce();
     }
 
+    // The stuck stop: the notice, and a quiet retry by itself after the next wait.
+    function stopStuck() {
+        stopped = true;
+        stuck = true;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        if (autoRetryTimer) clearTimeout(autoRetryTimer);
+        const wait = AUTO_RETRY_DELAYS_MS[Math.min(autoRetryStep, AUTO_RETRY_DELAYS_MS.length - 1)];
+        autoRetryTimer = setTimeout(function () {
+            autoRetryTimer = null;
+            autoRetryStep++;
+            retryAfterStop(false);
+        }, wait);
+        // A retry that failed counted nothing: the notice keeps what it said.
+        if (forcedMints.length) {
+            stuckRefused = forcedMints.some((m) => m.refused === 'live') ? 'live' : 'history';
+        }
+        showNotice();
+        settleReadyOnce();
+    }
+
+    // Leaves the stuck stop, from Retry (`manual`, which may show the checkbox)
+    // or the timer: the refusal count starts again and a new mint runs now. A
+    // session ends the stop and removes the notice; otherwise the gate is
+    // stuck again. Resolves with whether it minted a session.
+    function retryAfterStop(manual) {
+        if (!stopped || !stuck) return Promise.resolve(false);
+        if (autoRetryTimer) clearTimeout(autoRetryTimer);
+        autoRetryTimer = null;
+        stopped = false;
+        stuck = false;
+        forcedMints = [];
+        forcedPending = false;
+        writeStoredExp(0);
+        retryMint = true;
+        return doMint(!!manual).then(function () {
+            if (lastMintOk) hideNotice();
+            else if (!stopped) stopStuck();
+            return lastMintOk;
+        });
+    }
+
+    // Counts a mint towards the stuck rule only when a refusal asked for it.
+    // Any other mint but a retry's (a scheduled refresh, in practice) means the
+    // session held, and the automatic retry waits start again.
     function noteMint() {
         const now = Date.now();
-        mintTimes = mintTimes.filter((t) => now - t < STUCK_WINDOW_MS);
-        mintTimes.push(now);
-        if (mintTimes.length >= STUCK_MINTS) stopWithCard(COOKIE_HINT);
+        lastMintAt = now;
+        if (!forcedPending) {
+            if (!retryMint) autoRetryStep = 0;
+            return;
+        }
+        forcedPending = false;
+        forcedMints = forcedMints.filter((m) => now - m.at < STUCK_WINDOW_MS);
+        forcedMints.push({ at: now, refused: pendingRefused });
+        if (forcedMints.length >= STUCK_MINTS) stopStuck();
     }
 
     // A check that fails while the visitor can see the card replaces the
@@ -400,34 +590,95 @@ var globeTokenReady;
         }
     }
 
-    function writeStoredExp(expEpochSec) {
+    function writeStoredExp(expEpochSec, offsetMs) {
         try {
-            if (expEpochSec) localStorage.setItem(EXP_STORAGE_KEY, String(expEpochSec));
-            else localStorage.removeItem(EXP_STORAGE_KEY);
+            if (expEpochSec) {
+                localStorage.setItem(OFFSET_STORAGE_KEY, String(offsetMs || 0));
+                localStorage.setItem(MINT_AT_STORAGE_KEY, String(Date.now()));
+                localStorage.setItem(EXP_STORAGE_KEY, String(expEpochSec));
+            } else {
+                localStorage.removeItem(EXP_STORAGE_KEY);
+                localStorage.removeItem(OFFSET_STORAGE_KEY);
+                localStorage.removeItem(MINT_AT_STORAGE_KEY);
+            }
         } catch (e) {
             // ignore
         }
     }
 
-    function hasLifeLeft(expEpochSec) {
-        return expEpochSec * 1000 - Date.now() > REFRESH_MARGIN_MS;
+    // The stored mint time, or null when none is stored or it is not a number.
+    function readStoredMintAt() {
+        try {
+            const v = parseInt(localStorage.getItem(MINT_AT_STORAGE_KEY), 10);
+            return v > 0 ? v : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // A clock offset in ms, or null when `value` is not a number within
+    // MAX_CLOCK_OFFSET_MS.
+    function plausibleOffset(value) {
+        return Number.isFinite(value) && Math.abs(value) <= MAX_CLOCK_OFFSET_MS ? Math.round(value) : null;
+    }
+
+    function readStoredOffset() {
+        try {
+            const raw = localStorage.getItem(OFFSET_STORAGE_KEY);
+            if (raw === null || String(raw).trim() === '') return null;
+            return plausibleOffset(Number(raw));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Server clock minus device clock from the token response's Date header,
+    // or 0 when it is absent, unparsable or implausible.
+    function offsetFromResponse(resp) {
+        const header = resp && resp.headers && typeof resp.headers.get === 'function'
+            ? resp.headers.get('Date') : null;
+        const serverTime = header ? Date.parse(header) : NaN;
+        if (!Number.isFinite(serverTime)) return 0;
+        const offset = plausibleOffset(serverTime - Date.now());
+        return offset === null ? 0 : offset;
+    }
+
+    // The session's life left in ms: its server-time expiry against the device
+    // clock plus the offset.
+    function msLeft(expEpochSec, offsetMs) {
+        return expEpochSec * 1000 - (Date.now() + offsetMs);
+    }
+
+    function hasLifeLeft(expEpochSec, offsetMs) {
+        return msLeft(expEpochSec, offsetMs) > REFRESH_MARGIN_MS;
     }
 
     // Adopts an expiry stored by an earlier page load or another tab when it
-    // still has life left. Returns whether it did, i.e. whether a mint can be
-    // skipped.
+    // still has life left, or while its mint is under MIN_RENEW_MS old by the
+    // device clock, which needs no server time. Returns whether it did, i.e.
+    // whether a mint can be skipped. The stored offset goes with it; without
+    // one (written by a version that stores none) the page's own is used.
     function adoptStoredExp() {
         const stored = readStoredExp();
-        if (!stored || !hasLifeLeft(stored)) return false;
-        scheduleRefresh(stored);
+        if (!stored) return false;
+        const storedOffset = readStoredOffset();
+        const offset = storedOffset === null ? clockOffsetMs : storedOffset;
+        const mintAt = readStoredMintAt();
+        const age = mintAt === null ? -1 : Date.now() - mintAt;
+        const recent = age >= 0 && age < MIN_RENEW_MS;
+        if (!recent && !hasLifeLeft(stored, offset)) return false;
+        if (recent) renewFloor = Math.max(renewFloor, mintAt + MIN_RENEW_MS);
+        scheduleRefresh(stored, offset);
         return true;
     }
 
-    function scheduleRefresh(expEpochSec) {
+    function scheduleRefresh(expEpochSec, offsetMs) {
         tokenExp = expEpochSec;
+        clockOffsetMs = offsetMs;
         if (refreshTimer) clearTimeout(refreshTimer);
-        var msUntil = (expEpochSec * 1000) - Date.now() - REFRESH_MARGIN_MS;
+        var msUntil = msLeft(expEpochSec, offsetMs) - REFRESH_MARGIN_MS;
         if (msUntil < 0) msUntil = RETRY_DELAY_MS;
+        msUntil = Math.max(msUntil, renewFloor - Date.now());
         refreshTimer = setTimeout(function () {
             // Another tab may have refreshed the shared cookie in the meantime.
             if (!adoptStoredExp()) doMint();
@@ -439,7 +690,8 @@ var globeTokenReady;
     function refreshIfDue() {
         if (!enabled) return;
         if (lazy && !tokenExp) return;
-        if (tokenExp && hasLifeLeft(tokenExp)) return;
+        if (Date.now() < renewFloor) return;
+        if (tokenExp && hasLifeLeft(tokenExp, clockOffsetMs)) return;
         if (adoptStoredExp()) return;
         doMint();
     }
@@ -449,11 +701,15 @@ var globeTokenReady;
         refreshTimer = setTimeout(function () { doMint(); }, RETRY_DELAY_MS);
     }
 
-    function doMint() {
+    // `ask`: the visitor caused this mint, so the checkbox may show.
+    function doMint(ask) {
         if (!enabled || stopped) { settleReadyOnce(); return Promise.resolve(); }
         if (inFlight) return inFlight;
+        mayAsk = !!ask;
         inFlight = getTurnstileToken().then(function (result) {
             const body = result.widget === 'silent' ? { token: result.token, widget: 'silent' } : { token: result.token };
+            // Read after the challenge, which can wait minutes on a checkbox.
+            body.clientNow = Date.now();
             return fetch(TOKEN_ENDPOINT, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -462,22 +718,32 @@ var globeTokenReady;
             });
         }).then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (data) {
-                if (resp.ok && data && data.ok && data.exp) {
-                    writeStoredExp(data.exp);
-                    scheduleRefresh(data.exp);
+                // Only the gate's own JSON answer says whether it marks refusals.
+                if (data && typeof data.ok === 'boolean') markerMode = data.refusalMarker === true;
+                lastMintOk = !!(resp.ok && data && data.ok && data.exp);
+                if (lastMintOk) {
+                    const offset = offsetFromResponse(resp);
+                    renewFloor = Date.now() + MIN_RENEW_MS;
+                    writeStoredExp(data.exp, offset);
+                    scheduleRefresh(data.exp, offset);
                     noteMint();
                 } else {
                     // Config/verification problem: retry later without wedging the
                     // page. A request that needs a cookie surfaces a 403, which
                     // re-triggers a mint.
+                    forcedPending = false;
                     backoff();
                 }
                 return data;
             });
         }).catch(function () {
+            lastMintOk = false;
+            forcedPending = false;
             backoff();
         }).then(function (v) {
             inFlight = null;
+            retryMint = false;
+            mayAsk = false;
             settleReadyOnce();
             return v;
         });
@@ -487,18 +753,60 @@ var globeTokenReady;
     window.globeGateActive = function () { return enabled; };
     window.globeEnforcing = function () { return enforce; };
 
-    window.globeEnsureToken = function (force) {
+    function headerOf(res, name) {
+        try {
+            if (res && typeof res.getResponseHeader === 'function') return res.getResponseHeader(name);
+            if (res && res.headers && typeof res.headers.get === 'function') return res.headers.get(name);
+        } catch (e) {
+            // No headers to read.
+        }
+        return null;
+    }
+
+    // Whether a refused response is the gate's: status 403 and, once the
+    // server is known to mark its refusals, the marker header. A marked one
+    // switches the page to that rule.
+    window.globeGateRefusal = function (res) {
+        if (!enabled || !res || res.status != 403) return false;
+        const marked = headerOf(res, REFUSAL_HEADER) === REFUSAL_VALUE;
+        if (marked) markerMode = true;
+        return marked || !markerMode;
+    };
+
+    // `quiet`: the refused request was not one the visitor asked for (a live
+    // poll), so the checkbox does not show for it. `refused` is what the
+    // refusal held back: 'live' for the live poll, history otherwise.
+    window.globeEnsureToken = function (force, quiet, refused) {
         if (!enabled) return Promise.resolve();
-        if (force && mintTimes.length && Date.now() - mintTimes[mintTimes.length - 1] < RECENT_MINT_MS) {
+        const what = refused === 'live' ? 'live' : 'history';
+        if (force && stuck && what === 'live' && stuckRefused !== 'live') {
+            stuckRefused = 'live';
+            showNotice();
+        }
+        if (force && lastMintAt && Date.now() - lastMintAt < RECENT_MINT_MS) {
             return Promise.resolve();
         }
         if (force) {
+            if (stopped) return Promise.resolve();
+            if (!forcedPending || what === 'live') pendingRefused = what;
+            forcedPending = true;
             // The caller was refused, so the stored expiry describes a cookie
             // the server no longer accepts.
             writeStoredExp(0);
             if (!inFlight && refreshTimer) clearTimeout(refreshTimer);
         }
-        return doMint();
+        const ask = !!force && !quiet;
+        if (inFlight && ask && !mayAsk) {
+            // A quiet mint is running: it may show the checkbox from now on,
+            // and if it already gave up on one, a new mint asks.
+            mayAsk = true;
+            return inFlight.then(function () {
+                if (lastMintOk || stopped) return;
+                forcedPending = true;
+                return doMint(true);
+            });
+        }
+        return doMint(ask);
     };
 
     // navigator.cookieEnabled stays true when cookies are blocked for one site,

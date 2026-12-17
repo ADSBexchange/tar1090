@@ -376,17 +376,19 @@ function fetchFail(jqxhr, status, error) {
             checkMovement();
         }
         status = jqxhr.status;
-        // 403: re-mint the access token so the next poll carries a fresh cookie.
-        // Rate limited, since one cycle can fail several requests at once, and
-        // 403 has other causes that a token will not fix. The clock is local
-        // rather than `now`, which only advances on a successful response.
+        // The gate's 403: re-mint the access token so the next poll carries a
+        // fresh cookie. Rate limited, since one cycle can fail several requests
+        // at once. The clock is local rather than `now`, which only advances on
+        // a successful response. Any other 403 is reported as an error.
         const gateMintNow = (new Date()).getTime();
         if ((status == 403 || status == '403') && gateMintNow - lastGateMint > 30000
             && typeof globeGateActive === 'function' && globeGateActive()
+            && typeof globeGateRefusal === 'function' && globeGateRefusal(jqxhr)
             && typeof globeEnsureToken === 'function') {
             lastGateMint = gateMintNow;
             gateMintPending = true;
-            globeEnsureToken(true).then(function () {
+            // Quiet: a refused poll does not bring up the checkbox.
+            globeEnsureToken(true, true, 'live').then(function () {
                 gateMintPending = false;
                 // Refetch on the next tick rather than waiting out the poll
                 // interval, which grows with session age.
@@ -7927,7 +7929,8 @@ function getTrace(newPlane, hex, options) {
         // the next item (getTrace pops from options.list) rather than re-fetching
         // the failed one — acceptable, since the point is to re-arm the cookie.
         if (jqxhr && jqxhr.status === 403 && !options._globeGateRetried
-            && typeof globeGateActive === 'function' && globeGateActive()) {
+            && typeof globeGateActive === 'function' && globeGateActive()
+            && typeof globeGateRefusal === 'function' && globeGateRefusal(jqxhr)) {
             options._globeGateRetried = true;
             const retryHex = options.plane;
             globeEnsureToken(true).then(function() {
@@ -8355,7 +8358,8 @@ function loadReplay(ts) {
                 (response) => {
                     // 403: re-mint the access token once and reload this chunk.
                     if (response.status === 403 && replay.gateRetriedKey != rKey
-                        && typeof globeGateActive === 'function' && globeGateActive()) {
+                        && typeof globeGateActive === 'function' && globeGateActive()
+                        && typeof globeGateRefusal === 'function' && globeGateRefusal(response)) {
                         replay.gateRetriedKey = rKey;
                         ff();
                         globeEnsureToken(true).then(function() { loadReplay(ts); });
