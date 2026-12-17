@@ -19,7 +19,8 @@
 // expiry (globeTurnstileClockOffset, ms), and every expiry check adds it to
 // Date.now(). The refresh is then due at the server TTL minus the time since
 // the page received it, whatever the device clock says. Without the header
-// the offset is 0.
+// the offset is 0. Each token request also sends the device clock as
+// `clientNow` (ms).
 //
 // A page that sets `turnstileGateLazy = true` before this script skips the
 // load-time mint and sends its requests with whatever cookie the browser
@@ -57,10 +58,16 @@ var globeTokenReady;
     var RETRY_DELAY_MS = 60 * 1000;        // back off after a failed attempt
     const ATTEMPT_TIMEOUT_MS = 30 * 1000;  // limit on a silent challenge
     // This many successful mints made after a refused request, inside the
-    // window, stop minting and show a card with a Retry button. Scheduled,
+    // window, stop minting and show a notice with a Retry button. Scheduled,
     // backoff and focus/visibility mints do not count.
     const STUCK_MINTS = 3;
     const STUCK_WINDOW_MS = 2 * 60 * 1000;
+    // After that stop the gate retries by itself after the first wait, and
+    // after each later stop waits the next, the last repeating. A scheduled
+    // refresh that mints starts the list again.
+    const AUTO_RETRY_DELAYS_MS = [5, 15, 30, 60].map((min) => min * 60 * 1000);
+    // How long the outcome of a retry stays on the notice.
+    const NOTICE_OUTCOME_MS = 5000;
     // A refusal this soon after a mint is a request sent before the cookie was
     // set; its retry carries the new cookie, so no new mint is needed.
     const RECENT_MINT_MS = 10 * 1000;
@@ -82,7 +89,12 @@ var globeTokenReady;
     let silentAttempt = null;  // { resolve, reject, timer } for the silent widget
     var attempt = null;      // { settle, timer } for the challenge currently running
     var inFlight = null;
-    let stopped = false;     // a failure card is on screen; no further challenges
+    let stopped = false;     // a failure card or the stuck notice is on screen; no further challenges
+    let stuck = false;       // the stop is the stuck one, which Retry and the timer can leave
+    let autoRetryTimer = null;
+    let autoRetryStep = 0;   // index into AUTO_RETRY_DELAYS_MS for the next stuck stop
+    let retryMint = false;   // the mint now running was started by a retry
+    let lastMintOk = false;  // whether the last mint attempt minted a session
     let lastMintAt = 0;      // last successful mint of any kind, for RECENT_MINT_MS
     let forcedMintTimes = []; // successful mints made after a refusal, for STUCK_MINTS
     let forcedPending = false; // a refusal asked for the mint running or about to run
@@ -115,10 +127,15 @@ var globeTokenReady;
     // dismiss control: gated data cannot load until the check passes. If the
     // check fails while the overlay is up, the card says so and offers a reload.
     // Each card carries a short hint on why the check appears and what helps.
-    // Three states also show the failure card and stop minting: the cookie
-    // probe failing at load and the Turnstile script failing to load, which
-    // stay until a reload, and repeated refusals after minting, which offer a
-    // Retry that verifies again in place.
+    // Two states also show the failure card and stop minting until a reload:
+    // the cookie probe failing at load and the Turnstile script failing to load.
+    //
+    // Repeated refusals after minting stop minting too, but show a small notice
+    // at the top of the map instead, which takes clicks only on itself and
+    // offers Retry and Reload; the gate also retries by itself. The live feed
+    // needs no session, so the map keeps updating, and the gated requests
+    // (historical traces, the heatmap, replay, flight activity) fail as they
+    // would without the gate.
     //
     // On the globe the overlay covers only the map, below the in-map ad
     // (#tracking_leaderboard_container, z-index 99), so no ad slot is dimmed or
@@ -134,6 +151,11 @@ var globeTokenReady;
     let reloadButton = null;
     let retryButton = null;
     let awaitingTick = false;  // Turnstile is showing its checkbox
+    let notice = null;
+    let noticeTitle = null;
+    let noticeText = null;
+    let noticeButtons = null;
+    let noticeHideTimer = null;
 
     function buildOverlay() {
         overlay = document.createElement('div');
@@ -180,19 +202,10 @@ var globeTokenReady;
         });
         reloadButton.addEventListener('click', () => window.location.reload());
 
-        retryButton = document.createElement('button');
-        retryButton.type = 'button';
-        retryButton.textContent = 'Retry';
-        Object.assign(retryButton.style, {
-            padding: '6px 16px', fontSize: '14px', cursor: 'pointer', display: 'none', marginRight: '8px'
-        });
-        retryButton.addEventListener('click', retryAfterStop);
-
         showCheckCard();
         card.appendChild(cardTitle);
         card.appendChild(cardText);
         card.appendChild(cardContainer);
-        card.appendChild(retryButton);
         card.appendChild(reloadButton);
         card.appendChild(cardHint);
         overlay.appendChild(card);
@@ -208,11 +221,9 @@ var globeTokenReady;
         'this site, then reload.';
     const BLOCKED_HINT = 'The verification script from challenges.cloudflare.com did not load. ' +
         'Allow it in your ad or script blocker, then reload.';
-    const STUCK_HINT = 'Verification kept being refused. If this keeps happening, try turning ' +
-        'off your VPN or switching servers, or updating your browser.';
     const FAILED_TITLE = 'Flight data could not be verified';
     const RELOAD_TEXT = 'Reload the page to try again.';
-    const STUCK_TEXT = 'Try again, or reload the page.';
+    const NOTICE_TITLE = 'Flight history is paused';
 
     function showCheckCard() {
         cardTitle.textContent = 'Quick check before we load flight data';
@@ -220,16 +231,82 @@ var globeTokenReady;
         cardHint.textContent = CHECK_HINT;
         cardContainer.style.display = 'flex';
         reloadButton.style.display = 'none';
-        retryButton.style.display = 'none';
     }
 
-    function showFailedCard(hint, text, retry) {
+    function showFailedCard(hint) {
         cardTitle.textContent = FAILED_TITLE;
-        cardText.textContent = text || RELOAD_TEXT;
+        cardText.textContent = RELOAD_TEXT;
         cardHint.textContent = hint || FAILED_HINT;
         cardContainer.style.display = 'none';
         reloadButton.style.display = 'inline-block';
-        retryButton.style.display = retry ? 'inline-block' : 'none';
+    }
+
+    function noticeButton(label, onClick) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        Object.assign(b.style, { padding: '4px 14px', fontSize: '13px', cursor: 'pointer' });
+        b.addEventListener('click', onClick);
+        return b;
+    }
+
+    // The stuck notice: top centre of the map, clear of the in-map ad at the
+    // bottom right, and of the whole page without a map.
+    function buildNotice() {
+        notice = document.createElement('div');
+        notice.id = 'turnstile-gate-notice';
+        notice.setAttribute('role', 'status');
+        notice.setAttribute('aria-live', 'polite');
+        const map = document.getElementById('map_container');
+        Object.assign(notice.style, {
+            position: map ? 'absolute' : 'fixed',
+            zIndex: map ? MAP_OVERLAY_Z : PAGE_OVERLAY_Z, display: 'none',
+            width: 'max-content', boxSizing: 'border-box',
+            padding: '10px 14px', borderRadius: '6px', background: '#fff', color: '#222',
+            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.35)', fontFamily: 'sans-serif',
+            fontSize: '13px', lineHeight: '1.4', textAlign: 'left'
+        });
+        noticeTitle = document.createElement('div');
+        Object.assign(noticeTitle.style, { fontWeight: 'bold', marginBottom: '2px' });
+        noticeText = document.createElement('div');
+        noticeButtons = document.createElement('div');
+        Object.assign(noticeButtons.style, { display: 'none', gap: '8px', marginTop: '8px' });
+        retryButton = noticeButton('Retry', retryAfterStop);
+        noticeButtons.appendChild(retryButton);
+        noticeButtons.appendChild(noticeButton('Reload', () => window.location.reload()));
+        notice.appendChild(noticeTitle);
+        notice.appendChild(noticeText);
+        notice.appendChild(noticeButtons);
+        (map || document.body).appendChild(notice);
+    }
+
+    // A narrow map (a phone) has its buttons along the top and down the right
+    // edge: the notice goes below the top row and left of the column.
+    function placeNotice() {
+        const narrow = (notice.parentNode && notice.parentNode.clientWidth || 0) < 600;
+        Object.assign(notice.style, narrow
+            ? { top: '44px', left: '10px', transform: 'none', maxWidth: 'calc(100% - 60px)' }
+            : { top: '10px', left: '50%', transform: 'translateX(-50%)', maxWidth: 'min(420px, calc(100% - 20px))' });
+    }
+
+    function setNotice(title, text, buttons) {
+        if (!notice) buildNotice();
+        placeNotice();
+        if (noticeHideTimer) clearTimeout(noticeHideTimer);
+        noticeHideTimer = null;
+        noticeTitle.textContent = title;
+        noticeText.textContent = text;
+        noticeButtons.style.display = buttons ? 'flex' : 'none';
+        notice.style.display = 'block';
+    }
+
+    function hideNotice() {
+        if (notice) notice.style.display = 'none';
+    }
+
+    // Whole minutes, at least 1.
+    function minutesText(ms) {
+        return Math.max(1, Math.round(ms / 60000)) + ' min';
     }
 
     function overlayVisible() {
@@ -254,37 +331,71 @@ var globeTokenReady;
     }
 
     // Shows the failure card with `hint` and stops minting until the page is
-    // reloaded, or until Retry when `retry` is set.
-    function stopWithCard(hint, text, retry) {
+    // reloaded.
+    function stopWithCard(hint) {
         stopped = true;
         if (refreshTimer) clearTimeout(refreshTimer);
         if (!overlay) buildOverlay();
-        showFailedCard(hint, text, retry);
+        showFailedCard(hint);
         showOverlay();
         settleReadyOnce();
     }
 
-    // Retry on the stuck card: the refusal count starts again and a new mint
-    // runs now.
+    // The stuck stop: the notice, and a retry by itself after the next wait.
+    function stopStuck() {
+        stopped = true;
+        stuck = true;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        if (autoRetryTimer) clearTimeout(autoRetryTimer);
+        const wait = AUTO_RETRY_DELAYS_MS[Math.min(autoRetryStep, AUTO_RETRY_DELAYS_MS.length - 1)];
+        autoRetryTimer = setTimeout(function () {
+            autoRetryTimer = null;
+            autoRetryStep++;
+            retryAfterStop();
+        }, wait);
+        setNotice(NOTICE_TITLE, 'Live flights keep updating. Traces, the heatmap and flight activity ' +
+            'could not be verified. Trying again in ' + minutesText(wait) + '.', true);
+        settleReadyOnce();
+    }
+
+    // Leaves the stuck stop, from Retry or the timer: the refusal count starts
+    // again and a new mint runs now. Resolves with whether it minted a session.
     function retryAfterStop() {
-        if (!stopped) return Promise.resolve();
+        if (!stopped || !stuck) return Promise.resolve(false);
+        if (autoRetryTimer) clearTimeout(autoRetryTimer);
+        autoRetryTimer = null;
         stopped = false;
+        stuck = false;
         forcedMintTimes = [];
         forcedPending = false;
-        hideOverlay();
         writeStoredExp(0);
-        return doMint();
+        retryMint = true;
+        setNotice(NOTICE_TITLE, 'Verifying…', false);
+        return doMint().then(function () {
+            const ok = lastMintOk;
+            // A retry that ended in another stop has already replaced the text.
+            if (stuck) return ok;
+            if (ok) setNotice('Verified', 'Traces, the heatmap and flight activity are available again.', false);
+            else setNotice(NOTICE_TITLE, 'Verification did not finish. It runs again in a minute.', false);
+            noticeHideTimer = setTimeout(hideNotice, NOTICE_OUTCOME_MS);
+            return ok;
+        });
     }
 
     // Counts a mint towards the stuck rule only when a refusal asked for it.
+    // Any other mint but a retry's (a scheduled refresh, in practice) means the
+    // session held, and the automatic retry waits start again.
     function noteMint() {
         const now = Date.now();
         lastMintAt = now;
-        if (!forcedPending) return;
+        if (!forcedPending) {
+            if (!retryMint) autoRetryStep = 0;
+            return;
+        }
         forcedPending = false;
         forcedMintTimes = forcedMintTimes.filter((t) => now - t < STUCK_WINDOW_MS);
         forcedMintTimes.push(now);
-        if (forcedMintTimes.length >= STUCK_MINTS) stopWithCard(STUCK_HINT, STUCK_TEXT, true);
+        if (forcedMintTimes.length >= STUCK_MINTS) stopStuck();
     }
 
     // A check that fails while the visitor can see the card replaces the
@@ -546,6 +657,8 @@ var globeTokenReady;
         if (inFlight) return inFlight;
         inFlight = getTurnstileToken().then(function (result) {
             const body = result.widget === 'silent' ? { token: result.token, widget: 'silent' } : { token: result.token };
+            // Read after the challenge, which can wait minutes on a checkbox.
+            body.clientNow = Date.now();
             return fetch(TOKEN_ENDPOINT, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -554,7 +667,8 @@ var globeTokenReady;
             });
         }).then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (data) {
-                if (resp.ok && data && data.ok && data.exp) {
+                lastMintOk = !!(resp.ok && data && data.ok && data.exp);
+                if (lastMintOk) {
                     const offset = offsetFromResponse(resp);
                     writeStoredExp(data.exp, offset);
                     scheduleRefresh(data.exp, offset);
@@ -569,10 +683,12 @@ var globeTokenReady;
                 return data;
             });
         }).catch(function () {
+            lastMintOk = false;
             forcedPending = false;
             backoff();
         }).then(function (v) {
             inFlight = null;
+            retryMint = false;
             settleReadyOnce();
             return v;
         });
