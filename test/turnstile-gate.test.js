@@ -30,7 +30,9 @@ function memoryStorage(initial) {
 // `deviceAhead` (ms) gives the token response a Date header: the device clock
 // minus that much. Without it the response has no Date header.
 // Listeners for focus and visibilitychange are kept in `listeners`.
-function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = false, cookieEnabled, cookiesKept = true, clock, silentKey, onSilentExecute, protocol = "https:", deviceAhead } = {}) {
+// `refusalMarker`, when given, is a function whose value the token answer
+// carries as `refusalMarker` (left out when it returns undefined).
+function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = false, cookieEnabled, cookiesKept = true, clock, silentKey, onSilentExecute, protocol = "https:", deviceAhead, refusalMarker } = {}) {
   const calls = { scripts: 0, executes: 0, silentExecutes: 0, posts: 0, bodies: [], cookieWrites: [] };
   const listeners = [];
   const deviceNow = () => (clock ? clock.t : Date.now());
@@ -57,7 +59,10 @@ function loadGate({ storage, mintExp = 2000000000, onExecute, scriptFails = fals
       return Promise.resolve({
         ok: true,
         headers: { get: (name) => (name === "Date" ? date : null) },
-        json: () => Promise.resolve({ ok: true, exp: mintExp }),
+        json: () => {
+          const marker = refusalMarker ? refusalMarker() : undefined;
+          return Promise.resolve(marker === undefined ? { ok: true, exp: mintExp } : { ok: true, exp: mintExp, refusalMarker: marker });
+        },
       });
     },
     turnstile: {
@@ -702,4 +707,109 @@ test("the stuck state's own retry stays quiet; Retry may show the checkbox", asy
   await flush();
   assert.strictEqual(overlayOf(elements).style.visibility, "visible");
   assert.strictEqual(calls.posts, 4);
+});
+
+// ── The gate's own refusals (refusal marker) ──────────────────────────────
+
+// A refused response as jQuery (getResponseHeader) or fetch (headers.get) gives it.
+const jqxhr = (status, marker) => ({ status, getResponseHeader: (name) => (name === "X-Globe-Gate" ? (marker || null) : null) });
+const fetchResponse = (status, marker) => ({ status, headers: { get: (name) => (name === "X-Globe-Gate" ? (marker || null) : null) } });
+
+test("an old server (no refusalMarker): every 403 is the gate's, from jQuery or fetch, and three stop", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  await ctx.globeTokenReady;
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), true);
+  assert.strictEqual(ctx.globeGateRefusal(fetchResponse(403)), true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(404)), false);
+  for (let i = 0; i < 3; i++) {
+    clock.t += 15000;
+    assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), true);
+    await ctx.globeEnsureToken(true, true, "live");
+  }
+  assert.strictEqual(calls.posts, 4);
+  assert.strictEqual(noticeOf(elements).style.display, "flex");
+});
+
+test("a server that marks its refusals: an unmarked 403 is not the gate's, on the poll or one-shot requests", async () => {
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, refusalMarker: () => true });
+  await ctx.globeTokenReady;
+  for (let i = 0; i < 5; i++) {
+    assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), false);
+    assert.strictEqual(ctx.globeGateRefusal(fetchResponse(403)), false);
+  }
+  assert.strictEqual(calls.posts, 1);
+  assert.strictEqual(noticeOf(elements), undefined);
+});
+
+test("a server that marks its refusals: a marked 403 is the gate's, and three mints in two minutes stop", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock, refusalMarker: () => true });
+  await ctx.globeTokenReady;
+  for (let i = 0; i < 3; i++) {
+    clock.t += 15000;
+    assert.strictEqual(ctx.globeGateRefusal(i % 2 ? fetchResponse(403, "refused") : jqxhr(403, "refused")), true);
+    await ctx.globeEnsureToken(true);
+  }
+  assert.strictEqual(calls.posts, 4);
+  assert.strictEqual(noticeOf(elements).style.display, "flex");
+  assert.strictEqual(noticeTextOf(elements), "Flight history is paused.");
+});
+
+test("a marked 403 switches the page to the marked rule before any token answer said so", async () => {
+  const storage = memoryStorage({ [STORAGE_KEY]: String(nowSec() + 1800) });
+  const { ctx, calls } = loadGate({ storage });
+  await ctx.globeTokenReady;
+  assert.strictEqual(calls.posts, 0);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403, "refused")), true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), false);
+});
+
+test("each token answer from the gate sets the rule again, a refused one included", async () => {
+  const clock = { t: Date.now() };
+  let marker = true;
+  const { ctx } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock, refusalMarker: () => marker });
+  await ctx.globeTokenReady;
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), false);
+  marker = false;
+  clock.t += 15000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), true);
+  ctx.fetch = () => Promise.resolve({ ok: false, status: 403, headers: { get: () => null }, json: () => Promise.resolve({ ok: false, error: "verification_failed", refusalMarker: true }) });
+  clock.t += 15000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), false);
+  // An answer that is not the gate's JSON leaves the rule as it is.
+  ctx.fetch = () => Promise.resolve({ ok: false, status: 403, headers: { get: () => null }, json: () => Promise.reject(new Error("not json")) });
+  clock.t += 120000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(ctx.globeGateRefusal(jqxhr(403)), false);
+});
+
+test("the notice says live data is paused once a counted refusal was the live poll", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock, refusalMarker: () => true });
+  await ctx.globeTokenReady;
+  for (const refused of [undefined, "live", undefined]) {
+    clock.t += 15000;
+    await ctx.globeEnsureToken(true, refused === "live", refused);
+  }
+  assert.strictEqual(noticeTextOf(elements), "Live flight data is paused.");
+});
+
+test("a live refusal while stuck on history switches the notice, and a failed retry keeps it", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock, refusalMarker: () => true });
+  await reachStuck(ctx, clock);
+  assert.strictEqual(noticeTextOf(elements), "Flight history is paused.");
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(noticeTextOf(elements), "Flight history is paused.");
+  clock.t += 15000;
+  await ctx.globeEnsureToken(true, true, "live");
+  assert.strictEqual(noticeTextOf(elements), "Live flight data is paused.");
+  assert.strictEqual(calls.posts, 4);
+  ctx.fetch = () => Promise.resolve({ ok: false, headers: { get: () => null }, json: () => Promise.resolve({ ok: false, refusalMarker: true }) });
+  assert.strictEqual(await retryOf(elements).click(), false);
+  assert.strictEqual(noticeTextOf(elements), "Live flight data is paused.");
 });
