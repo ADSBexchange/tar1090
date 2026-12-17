@@ -133,13 +133,15 @@ function runAPI(icao, fullDisplay, toggleDisplayContainer, _callback) {
           jQuery(".spinner-container").hide();
         },
         error: function (error) {
-          // A 403 from the gate means the access cookie is missing or expired:
+          // The gate's 403 (globeGateRefusal) means the access cookie is missing or expired:
           // mint a new one and retry once, as the trace fetches do.
           if (
             error.status == 403 &&
             !gateRetried &&
             typeof globeGateActive === "function" &&
             globeGateActive() &&
+            typeof globeGateRefusal === "function" &&
+            globeGateRefusal(error) &&
             typeof globeEnsureToken === "function"
           ) {
             gateRetried = true;

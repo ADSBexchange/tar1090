@@ -32,6 +32,17 @@
 // state's own retry, a refused live poll) gives up when Turnstile wants a
 // tick, and waits for the next attempt.
 //
+// The server marks each refusal it issues for the gate with the response
+// header `X-Globe-Gate: refused`, and each token answer carries
+// `refusalMarker: true`. Once the page has seen either, only a marked 403
+// re-mints and counts towards the stop rule (globeGateRefusal); an unmarked
+// 403 goes to the caller's normal error handling. Until then every 403 counts
+// as the gate's. The mode is kept in memory only, and each token answer sets
+// it again.
+//
+// The stuck notice names what was refused: live flight data when one of the
+// counted refusals came from the live poll, flight history otherwise.
+//
 // A page that sets `turnstileGateLazy = true` before this script skips the
 // load-time mint and sends its requests with whatever cookie the browser
 // already holds, minting only when one of them is refused (a 403 handler calls
@@ -53,8 +64,11 @@
 // Exports (globals, since tar1090 has no module system):
 //   globeTokenReady          - Promise, resolves once an initial token attempt
 //                           settles (or immediately when disabled)
-//   globeEnsureToken(force, quiet) - Promise, mint a token now (called on a
-//                           403); `quiet` keeps the checkbox from showing
+//   globeEnsureToken(force, quiet, refused) - Promise, mint a token now
+//                           (called on a 403); `quiet` keeps the checkbox from
+//                           showing; `refused` is 'live' for the live poll
+//   globeGateRefusal(res)    - bool, whether a refused response (a jqXHR or a
+//                           fetch Response) is the gate's and worth a mint
 //   globeGateActive()        - bool, whether the gate is active on this page
 //   globeEnforcing()         - bool, whether access should block on a token
 
@@ -92,6 +106,9 @@ var globeTokenReady;
     // Device clock (epoch ms) at the mint that stored the expiry.
     const MINT_AT_STORAGE_KEY = 'globeTurnstileMintAt';
     const MAX_CLOCK_OFFSET_MS = 100 * 365 * 86400 * 1000;
+    // The header, and its value, on every refusal the gate issues.
+    const REFUSAL_HEADER = 'X-Globe-Gate';
+    const REFUSAL_VALUE = 'refused';
 
     var enabled = false;
     var enforce = false;
@@ -114,8 +131,11 @@ var globeTokenReady;
     let mayAsk = false;      // the mint now running may show the checkbox
     let renewFloor = 0;      // device time before which only a refusal mints
     let lastMintAt = 0;      // last successful mint of any kind, for RECENT_MINT_MS
-    let forcedMintTimes = []; // successful mints made after a refusal, for STUCK_MINTS
+    let forcedMints = [];    // { at, refused } of mints made after a refusal, for STUCK_MINTS
     let forcedPending = false; // a refusal asked for the mint running or about to run
+    let pendingRefused = 'history'; // what the refusals behind the pending mint held back
+    let stuckRefused = 'history';   // what the stuck notice says is paused
+    let markerMode = false;  // the server marks its refusals: only a marked 403 is the gate's
     var refreshTimer = null;
     var tokenExp = 0;
     let clockOffsetMs = 0;   // server clock minus device clock, for tokenExp
@@ -170,6 +190,7 @@ var globeTokenReady;
     let retryButton = null;
     let awaitingTick = false;  // Turnstile is showing its checkbox
     let notice = null;
+    let noticeText = null;
 
     function buildOverlay() {
         overlay = document.createElement('div');
@@ -237,7 +258,10 @@ var globeTokenReady;
         'Allow it in your ad or script blocker, then reload.';
     const FAILED_TITLE = 'Flight data could not be verified';
     const RELOAD_TEXT = 'Reload the page to try again.';
-    const NOTICE_TEXT = 'Flight history is paused.';
+    const PAUSED_TEXTS = {
+        live: 'Live flight data is paused.',
+        history: 'Flight history is paused.'
+    };
 
     function showCheckCard() {
         cardTitle.textContent = 'Quick check before we load flight data';
@@ -272,8 +296,8 @@ var globeTokenReady;
             boxShadow: '0 4px 16px rgba(0, 0, 0, 0.35)', fontFamily: 'sans-serif',
             fontSize: '13px', lineHeight: '1.4', textAlign: 'left'
         });
-        const text = document.createElement('span');
-        text.textContent = NOTICE_TEXT;
+        noticeText = document.createElement('span');
+        noticeText.textContent = PAUSED_TEXTS.history;
         retryButton = document.createElement('button');
         retryButton.type = 'button';
         retryButton.textContent = 'Retry';
@@ -285,7 +309,7 @@ var globeTokenReady;
                 return ok;
             });
         });
-        notice.appendChild(text);
+        notice.appendChild(noticeText);
         notice.appendChild(retryButton);
         (map || document.body).appendChild(notice);
     }
@@ -301,6 +325,7 @@ var globeTokenReady;
 
     function showNotice() {
         if (!notice) buildNotice();
+        noticeText.textContent = PAUSED_TEXTS[stuckRefused];
         placeNotice();
         notice.style.display = 'flex';
     }
@@ -358,6 +383,10 @@ var globeTokenReady;
             autoRetryStep++;
             retryAfterStop(false);
         }, wait);
+        // A retry that failed counted nothing: the notice keeps what it said.
+        if (forcedMints.length) {
+            stuckRefused = forcedMints.some((m) => m.refused === 'live') ? 'live' : 'history';
+        }
         showNotice();
         settleReadyOnce();
     }
@@ -372,7 +401,7 @@ var globeTokenReady;
         autoRetryTimer = null;
         stopped = false;
         stuck = false;
-        forcedMintTimes = [];
+        forcedMints = [];
         forcedPending = false;
         writeStoredExp(0);
         retryMint = true;
@@ -394,9 +423,9 @@ var globeTokenReady;
             return;
         }
         forcedPending = false;
-        forcedMintTimes = forcedMintTimes.filter((t) => now - t < STUCK_WINDOW_MS);
-        forcedMintTimes.push(now);
-        if (forcedMintTimes.length >= STUCK_MINTS) stopStuck();
+        forcedMints = forcedMints.filter((m) => now - m.at < STUCK_WINDOW_MS);
+        forcedMints.push({ at: now, refused: pendingRefused });
+        if (forcedMints.length >= STUCK_MINTS) stopStuck();
     }
 
     // A check that fails while the visitor can see the card replaces the
@@ -689,6 +718,8 @@ var globeTokenReady;
             });
         }).then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (data) {
+                // Only the gate's own JSON answer says whether it marks refusals.
+                if (data && typeof data.ok === 'boolean') markerMode = data.refusalMarker === true;
                 lastMintOk = !!(resp.ok && data && data.ok && data.exp);
                 if (lastMintOk) {
                     const offset = offsetFromResponse(resp);
@@ -722,15 +753,42 @@ var globeTokenReady;
     window.globeGateActive = function () { return enabled; };
     window.globeEnforcing = function () { return enforce; };
 
+    function headerOf(res, name) {
+        try {
+            if (res && typeof res.getResponseHeader === 'function') return res.getResponseHeader(name);
+            if (res && res.headers && typeof res.headers.get === 'function') return res.headers.get(name);
+        } catch (e) {
+            // No headers to read.
+        }
+        return null;
+    }
+
+    // Whether a refused response is the gate's: status 403 and, once the
+    // server is known to mark its refusals, the marker header. A marked one
+    // switches the page to that rule.
+    window.globeGateRefusal = function (res) {
+        if (!enabled || !res || res.status != 403) return false;
+        const marked = headerOf(res, REFUSAL_HEADER) === REFUSAL_VALUE;
+        if (marked) markerMode = true;
+        return marked || !markerMode;
+    };
+
     // `quiet`: the refused request was not one the visitor asked for (a live
-    // poll), so the checkbox does not show for it.
-    window.globeEnsureToken = function (force, quiet) {
+    // poll), so the checkbox does not show for it. `refused` is what the
+    // refusal held back: 'live' for the live poll, history otherwise.
+    window.globeEnsureToken = function (force, quiet, refused) {
         if (!enabled) return Promise.resolve();
+        const what = refused === 'live' ? 'live' : 'history';
+        if (force && stuck && what === 'live' && stuckRefused !== 'live') {
+            stuckRefused = 'live';
+            showNotice();
+        }
         if (force && lastMintAt && Date.now() - lastMintAt < RECENT_MINT_MS) {
             return Promise.resolve();
         }
         if (force) {
             if (stopped) return Promise.resolve();
+            if (!forcedPending || what === 'live') pendingRefused = what;
             forcedPending = true;
             // The caller was refused, so the stored expiry describes a cookie
             // the server no longer accepts.
