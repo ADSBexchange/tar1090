@@ -198,13 +198,17 @@ test("the refresh timer mints when no fresher expiry is stored", async () => {
   assert.strictEqual(calls.posts, 1);
 });
 
+// A session stored by an earlier load, so that the load mints nothing.
+const storedSession = () => memoryStorage({ [STORAGE_KEY]: String(nowSec() + 1800) });
+
 test("a tick after the silent-challenge timeout still mints", async () => {
-  const storage = memoryStorage();
+  const storage = storedSession();
   let opts = null;
   const { ctx, calls, timers, elements } = loadGate({
     storage,
     onExecute: (o) => { opts = o; o["before-interactive-callback"](); },
   });
+  const done = ctx.globeEnsureToken(true);
   await flush();
   assert.strictEqual(overlayOf(elements).style.visibility, "visible");
   const timeout = timers.find((t) => t.ms === 30 * 1000);
@@ -213,18 +217,18 @@ test("a tick after the silent-challenge timeout still mints", async () => {
   assert.strictEqual(calls.posts, 0);
   opts["after-interactive-callback"]();
   opts.callback("tok");
-  await ctx.globeTokenReady;
+  await done;
   assert.strictEqual(calls.posts, 1);
   assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
 });
 
 test("a failure while the checkbox is shown replaces it with the reload message", async () => {
-  const storage = memoryStorage();
+  const storage = storedSession();
   const { ctx, calls, elements } = loadGate({
     storage,
     onExecute: (o) => { o["before-interactive-callback"](); o["error-callback"](); },
   });
-  await ctx.globeTokenReady;
+  await ctx.globeEnsureToken(true);
   assert.strictEqual(calls.posts, 0);
   assert.strictEqual(overlayOf(elements).style.visibility, "visible");
   assert.strictEqual(titleOf(elements).textContent, "Flight data could not be verified");
@@ -255,11 +259,8 @@ test("a refusal right after a mint retries without minting again", async () => {
 
 const retryOf = (elements) => elements.find((el) => el.textContent === "Retry");
 const noticeOf = (elements) => elements.find((el) => el.id === "turnstile-gate-notice");
-// The notice's title and text, joined.
-const noticeTextOf = (elements) => {
-  const i = elements.indexOf(noticeOf(elements));
-  return `${elements[i + 1].textContent} ${elements[i + 2].textContent}`;
-};
+// The notice's line.
+const noticeTextOf = (elements) => elements[elements.indexOf(noticeOf(elements)) + 1].textContent;
 const AUTO_RETRY_MIN = [5, 15, 30, 60];
 
 // Three refusal-driven mints 15 s apart after the load-time mint.
@@ -274,7 +275,7 @@ async function reachStuck(ctx, clock) {
 test("a third refusal-driven mint inside two minutes shows the notice, not the card, and stops minting", async () => {
   const storage = memoryStorage();
   const clock = { t: Date.now() };
-  const { ctx, calls, elements } = loadGate({ storage, mintExp: nowSec() + 3600, clock });
+  const { ctx, calls, elements, timers } = loadGate({ storage, mintExp: nowSec() + 3600, clock });
   await ctx.globeTokenReady;
   for (let i = 0; i < 2; i++) {
     clock.t += 15000;
@@ -285,9 +286,10 @@ test("a third refusal-driven mint inside two minutes shows the notice, not the c
   await ctx.globeEnsureToken(true);
   assert.strictEqual(calls.posts, 4);
   assert.strictEqual(overlayOf(elements).style.visibility, "hidden");
-  assert.strictEqual(noticeOf(elements).style.display, "block");
-  assert.match(noticeTextOf(elements), /Flight history is paused Live flights keep updating\. .* Trying again in 5 min\./);
+  assert.strictEqual(noticeOf(elements).style.display, "flex");
+  assert.strictEqual(noticeTextOf(elements), "Flight history is paused.");
   assert.ok(retryOf(elements));
+  assert.strictEqual(timers.at(-1).ms, 5 * 60 * 1000);
   clock.t += 15000;
   await ctx.globeEnsureToken(true);
   assert.strictEqual(calls.executes, 4);
@@ -341,18 +343,18 @@ test("a refusal right after a scheduled mint still retries without minting", asy
   assert.strictEqual(calls.posts, 1);
 });
 
-test("Retry mints at once, says so on the notice and counts refusals afresh", async () => {
+test("Retry mints at once, removes the notice and counts refusals afresh", async () => {
   const clock = { t: Date.now() };
-  const { ctx, calls, elements, timers } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
   await reachStuck(ctx, clock);
   assert.strictEqual(calls.posts, 4);
   clock.t += 15000;
   const done = retryOf(elements).click();
-  assert.match(noticeTextOf(elements), /Verifying/);
+  assert.strictEqual(retryOf(elements).disabled, true);
+  assert.strictEqual(noticeTextOf(elements), "Flight history is paused.");
   assert.strictEqual(await done, true);
   assert.strictEqual(calls.posts, 5);
-  assert.match(noticeTextOf(elements), /^Verified /);
-  timers.find((t) => t.ms === 5000).fn();
+  assert.strictEqual(retryOf(elements).disabled, false);
   assert.strictEqual(noticeOf(elements).style.display, "none");
   clock.t += 15000;
   await ctx.globeEnsureToken(true);
@@ -370,7 +372,7 @@ test("the stuck stop retries by itself after 5 minutes, and later stops wait 15,
       clock.t += 15000;
       await ctx.globeEnsureToken(true);
     }
-    assert.match(noticeTextOf(elements), new RegExp(`Trying again in ${min} min\\.`));
+    assert.strictEqual(noticeOf(elements).style.display, "flex");
     const auto = timers[timers.length - 1];
     assert.strictEqual(auto.ms, min * 60 * 1000);
     const before = calls.posts;
@@ -379,7 +381,8 @@ test("the stuck stop retries by itself after 5 minutes, and later stops wait 15,
     await ctx.globeEnsureToken(false);
     await flush();
     assert.strictEqual(calls.posts, before + 1);
-    assert.match(noticeTextOf(elements), /^Verified /);
+    // Recovery takes the notice away without a word.
+    assert.strictEqual(noticeOf(elements).style.display, "none");
   }
 });
 
@@ -405,22 +408,22 @@ test("a scheduled refresh that mints starts the retry waits again at 5 minutes",
     clock.t += 15000;
     await ctx.globeEnsureToken(true);
   }
-  assert.match(noticeTextOf(elements), /Trying again in 15 min\./);
+  assert.strictEqual(timers.at(-1).ms, 15 * 60 * 1000);
   await retryOf(elements).click();
   // The retry's session reaches its scheduled refresh.
   clock.t += 3600 * 1000;
-  timers.filter((t) => t.ms === 60 * 1000 || t.ms > 50 * 60 * 1000).at(-1).fn();
+  timers.filter((t) => t.ms === 60 * 1000 || t.ms >= 50 * 60 * 1000).at(-1).fn();
   await ctx.globeEnsureToken(false);
   for (let i = 0; i < 3; i++) {
     clock.t += 15000;
     await ctx.globeEnsureToken(true);
   }
-  assert.match(noticeTextOf(elements), /Trying again in 5 min\./);
+  assert.strictEqual(timers.at(-1).ms, 5 * 60 * 1000);
 });
 
-test("a retry whose token request is refused reports false and says so", async () => {
+test("a retry whose token request is refused reports false and is stuck again, at the same wait", async () => {
   const clock = { t: Date.now() };
-  const { ctx, calls, elements } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  const { ctx, calls, elements, timers } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
   await reachStuck(ctx, clock);
   ctx.fetch = (_url, init) => {
     calls.posts++;
@@ -428,7 +431,8 @@ test("a retry whose token request is refused reports false and says so", async (
     return Promise.resolve({ ok: false, headers: { get: () => null }, json: () => Promise.resolve({ ok: false }) });
   };
   assert.strictEqual(await retryOf(elements).click(), false);
-  assert.match(noticeTextOf(elements), /did not finish/);
+  assert.strictEqual(noticeOf(elements).style.display, "flex");
+  assert.strictEqual(timers.at(-1).ms, 5 * 60 * 1000);
 });
 
 test("the cookie stop takes no Retry and does not retry by itself", async () => {
@@ -583,4 +587,119 @@ test("an unrendered silent key placeholder leaves only the managed widget", asyn
   await ctx.globeTokenReady;
   assert.strictEqual(calls.silentExecutes, 0);
   assert.deepStrictEqual(withoutClock(calls.bodies), [{ token: "tok" }]);
+});
+
+const MIN_RENEW_MS = 50 * 60 * 1000;
+
+test("a device clock 2 h fast with no Date header mints once, not every 60 s", async () => {
+  const ahead = 2 * 3600 * 1000;
+  const clock = { t: Date.now() };
+  const storage = memoryStorage();
+  // The server's hour, from its own clock; without the header the page cannot tell.
+  const exp = Math.floor((clock.t - ahead) / 1000) + 3600;
+  const { ctx, calls, timers, listeners } = loadGate({ storage, mintExp: exp, clock });
+  await ctx.globeTokenReady;
+  await flush();
+  assert.strictEqual(calls.posts, 1);
+  const refresh = timers.at(-1);
+  assert.strictEqual(refresh.ms, MIN_RENEW_MS);
+  const focus = listeners.find((l) => l.type === "focus").fn;
+  for (let i = 0; i < 49; i++) {
+    clock.t += 60 * 1000;
+    focus();
+    await flush();
+  }
+  assert.strictEqual(calls.posts, 1);
+  assert.strictEqual(storage.data.globeTurnstileMintAt, String(clock.t - 49 * 60 * 1000));
+  // A reload inside the 50 minutes adopts the session from its mint time.
+  const reload = loadGate({ storage, mintExp: exp, clock });
+  await reload.ctx.globeTokenReady;
+  assert.strictEqual(reload.calls.posts, 0);
+  assert.strictEqual(reload.timers.at(-1).ms, 60 * 1000);
+  // The first page renews when its timer fires, 50 minutes after the mint.
+  clock.t += 60 * 1000;
+  refresh.fn();
+  await flush();
+  await flush();
+  assert.strictEqual(calls.posts, 2);
+});
+
+test("a refused request still mints inside the 50 minutes, after the 10 s guard", async () => {
+  const clock = { t: Date.now() };
+  const { ctx, calls } = loadGate({ storage: memoryStorage(), mintExp: nowSec() + 3600, clock });
+  await ctx.globeTokenReady;
+  clock.t += 20000;
+  await ctx.globeEnsureToken(true);
+  assert.strictEqual(calls.posts, 2);
+});
+
+test("a load-time mint gives up when the challenge wants a tick, and shows nothing", async () => {
+  const { ctx, calls, elements } = loadGate({
+    storage: memoryStorage(),
+    onExecute: (o) => { o["before-interactive-callback"](); },
+  });
+  await ctx.globeTokenReady;
+  await flush();
+  assert.strictEqual(calls.posts, 0);
+  assert.notStrictEqual(overlayOf(elements).style.visibility, "visible");
+});
+
+test("a refused gated request joining the load-time mint lets it show the checkbox", async () => {
+  const { ctx, calls, elements } = loadGate({
+    storage: memoryStorage(),
+    onExecute: (o) => { o["before-interactive-callback"](); },
+  });
+  void ctx.globeEnsureToken(true);
+  await flush();
+  assert.strictEqual(calls.executes, 1);
+  assert.strictEqual(overlayOf(elements).style.visibility, "visible");
+});
+
+test("after a quiet mint gave up on the tick, a refused gated request asks", async () => {
+  const { ctx, calls, elements } = loadGate({
+    storage: memoryStorage(),
+    onExecute: (o) => { o["before-interactive-callback"](); },
+  });
+  await ctx.globeTokenReady;
+  await flush();
+  assert.notStrictEqual(overlayOf(elements).style.visibility, "visible");
+  void ctx.globeEnsureToken(true);
+  await flush();
+  assert.strictEqual(calls.executes, 2);
+  assert.strictEqual(overlayOf(elements).style.visibility, "visible");
+});
+
+test("a quiet refusal (a live poll) does not bring up the checkbox", async () => {
+  const { ctx, calls, elements } = loadGate({
+    storage: storedSession(),
+    onExecute: (o) => { o["before-interactive-callback"](); },
+  });
+  await ctx.globeEnsureToken(true, true);
+  await flush();
+  assert.strictEqual(calls.posts, 0);
+  assert.notStrictEqual(overlayOf(elements).style.visibility, "visible");
+});
+
+test("the stuck state's own retry stays quiet; Retry may show the checkbox", async () => {
+  const clock = { t: Date.now() };
+  let ask = false;
+  const { ctx, calls, elements, timers } = loadGate({
+    storage: memoryStorage(), mintExp: nowSec() + 3600, clock,
+    onExecute: (o) => {
+      if (ask) o["before-interactive-callback"]();
+      else Promise.resolve().then(() => o.callback("tok"));
+    },
+  });
+  await reachStuck(ctx, clock);
+  ask = true;
+  timers.at(-1).fn();
+  await flush();
+  await flush();
+  assert.notStrictEqual(overlayOf(elements).style.visibility, "visible");
+  assert.strictEqual(noticeOf(elements).style.display, "flex");
+  void retryOf(elements).click();
+  await flush();
+  await flush();
+  assert.strictEqual(overlayOf(elements).style.visibility, "visible");
+  assert.strictEqual(calls.posts, 4);
 });

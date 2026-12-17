@@ -386,7 +386,8 @@ function fetchFail(jqxhr, status, error) {
             && typeof globeEnsureToken === 'function') {
             lastGateMint = gateMintNow;
             gateMintPending = true;
-            globeEnsureToken(true).then(function () {
+            // Quiet: a refused poll does not bring up the checkbox.
+            globeEnsureToken(true, true).then(function () {
                 gateMintPending = false;
                 // Refetch on the next tick rather than waiting out the poll
                 // interval, which grows with session age.
